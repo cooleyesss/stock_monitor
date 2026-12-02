@@ -194,6 +194,8 @@ def rollover(state, now, dry=False):
                   f"(14:45兜底未成交, 多为现金不足), 残腿放弃回补")
     state.pop("v3_last_open", None)
     state.pop("v3_idle", None)   # v3未成交原因记录(2026-11-11), 每日重置
+    state.pop("v3_spike_peak", None)   # 急拉峰顶(2026-12-02两段式), 每日重置
+    state.pop("lunch_shape", None)   # 午盘重预测当日形态(2026-11-23), 每日重置
     for pos in state["positions"].values():
         pos.pop("today_bought", None)   # T+1: 隔夜今仓变昨仓
     save_state(state, dry)

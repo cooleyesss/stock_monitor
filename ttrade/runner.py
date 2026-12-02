@@ -68,8 +68,9 @@ def in_window(now):
 
 def seconds_to_next_window(now):
     """距下一个"需要醒来的时点"秒数(用于精确休眠); 窗口内返回0
-    醒来时点(2026-11-16新闻雷达+SVM日频): 8:45(隔夜新闻汇总) / 9:00(ML日频重训)
-    / 9:25(t_plan生成竞价) / 9:30开盘 / 13:00午休结束; 收盘后睡到下一工作日8:45
+    醒来时点(2026-11-16新闻雷达+SVM日频, 2026-11-23午盘重预测): 8:45(隔夜新闻汇总)
+    / 9:00(ML日频重训) / 9:25(t_plan生成竞价) / 9:30开盘 / 11:31(午盘重预测)
+    / 13:00午休结束; 收盘后睡到下一工作日8:45
     (监控进程15:15起不再被stop.ps1杀死, 过夜存活供次日早间雷达/训练)"""
     if now.weekday() >= 5:
         return config.IDLE_SLEEP_SECONDS
@@ -82,7 +83,9 @@ def seconds_to_next_window(now):
         target = datetime.datetime.combine(now.date(), datetime.time(9, 25))
     elif t < datetime.time(9, 30):
         target = datetime.datetime.combine(now.date(), datetime.time(9, 30))
-    elif datetime.time(11, 30) < t < datetime.time(13, 0):
+    elif datetime.time(11, 30) < t < datetime.time(11, 31):
+        target = datetime.datetime.combine(now.date(), datetime.time(11, 31))
+    elif datetime.time(11, 31) <= t < datetime.time(13, 0):
         target = datetime.datetime.combine(now.date(), datetime.time(13, 0))
     elif t >= datetime.time(15, 0):
         d = now.date() + datetime.timedelta(days=1)
@@ -104,11 +107,12 @@ def collect_codes(state, tplan):
 
 
 def _regime_of_today(now):
-    """大盘门控(每轮算一次全股共享): 上证指数行情+分时VWAP; 失败按中性不拦截"""
+    """大盘门控(每轮算一次全股共享): 上证行情+分时VWAP+日K多日形态; 失败按中性不拦截"""
     try:
         iq = quotes.get_index_quote()
         ib = quotes.get_bars_1m(config.REGIME_INDEX_ALIAS)
-        return vote.regime_state(iq, vote.bars_of_day(ib, textparse.today_str(now)))
+        dk = quotes.fetch_kline_bars(config.REGIME_INDEX_ALIAS, 101, 30)  # 日K(klt=101, 缓存池)
+        return vote.regime_state(iq, vote.bars_of_day(ib, textparse.today_str(now)), dk)
     except Exception as e:
         print("[大盘门控] 获取失败, 本轮按中性处理:", e)
         return None
@@ -234,7 +238,7 @@ def main():
     if config.STRAT_V3_EN and getattr(config, "V3_ML_EN", False):
         strat_mode += " + SVM日频方向指导(交易日9:00重训, 涨禁反T/跌禁正T与回补)"
     print(f"刷新{config.REFRESH_SECONDS}秒 | 交易时段 工作日9:30-11:30/13:00-15:00 | "
-          f"8:45新闻雷达隔夜汇总 | 9:00 SVM日频重训 | "
+          f"8:45新闻雷达隔夜汇总 | 9:00 SVM日频重训 | 11:31午盘重预测 | "
           f"15:15收盘战报 | 止损模式:{config.STOP_LOSS_MODE} | "
           f"做T股数=当日持仓1/3 | AI(DeepSeek): {ai_mode} | "
           f"量化引擎: {quant_mode}")
@@ -248,6 +252,7 @@ def main():
     last_snapshot = None
     last_plan_mtime = None
     last_auction_date = None
+    last_lunch_date = None
     last_brief_date = None
     last_ml_date = None
     while True:
@@ -288,6 +293,18 @@ def main():
                 except Exception as e:
                     print("[t_plan生成] 失败(不影响主流程):", e)
                 last_auction_date = now.date()
+            # 11:31 午盘重预测(每日一次, 2026-11-23): 上午形态 → 调整下午做T
+            # 区间/T量并写回t_plan(下轮run_cycle自动重载); 窗口放宽到13:00前,
+            # 进程若11:31未醒(午休重启等), 12:xx仍可补跑(上午bar切片仍可取)
+            if (now.weekday() < 5 and last_lunch_date != now.date()
+                    and datetime.time(11, 30) < now.time() < datetime.time(13, 0)
+                    and getattr(config, "LUNCH_REPREDICT_EN", True)):
+                try:
+                    from ttrade import lunch
+                    lunch.repredict(state, now, DRY_RUN)
+                except Exception as e:
+                    print("[午盘重预测] 失败(不影响主流程):", e)
+                last_lunch_date = now.date()
             # 收盘报告: 工作日15:15后触发一次(正常由stop.ps1日跑承担, 此处为监控兜底)
             if now.weekday() < 5 and now.time() >= datetime.time(15, 15) \
                     and state.get("eod_sent") != textparse.today_str(now):

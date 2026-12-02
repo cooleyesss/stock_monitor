@@ -316,15 +316,35 @@ VWAP_DEV = 0.02               # 高抛VWAP乖离阈值 / 正T深乖离阈值(取
 GAP_FLAT = 0.01               # 平开区间(±1%内当日不做T)
 
 
+def lunch_shift(plan, atr, am_bars, lot):
+    """午盘重预测回测版(2026-11-23, 与实盘ttrade/lunch.py同源):
+    上午形态 → down: hi1下移(反弹即卖)+下午禁正T(不接飞刀, v3的one_way_dn
+    只看竞价gap, lunch用上午实际走势确认); v_recover: 正T乖离门槛放宽
+    (探底回升日回踩VWAP附近即买点, -2%太苛刻); up: 低吸区上移防回落;
+    涨势日hi1不上移(下午冲高兑现概率60~71%); 返回(新plan, pm_lot, shape)"""
+    from ttrade import lunch
+    shape, info = lunch.classify(am_bars)
+    if shape is None or not atr or atr <= 0:
+        return plan, None, None
+    p2 = dict(plan)
+    if shape == "down":
+        p2["hi1"] = round(plan["hi1"] - atr * lunch._DOWN_SELL_SHIFT, 3)
+    pm_lot = lunch.pm_lot(lot, shape, False)
+    return p2, pm_lot, shape
+
+
 def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
             stall_n=2, stall_dev=0.012, support_dev=0.015, edge=0.006,
-            inside_block=False, ml=None):
+            inside_block=False, ml=None, lunch_en=False, atr=None,
+            spike_cfg=None):
     """返回当日正T腿(隔日出场, 由外层跨日处理)
     chip_en=True时镜像实盘ttrade_v3筹码密集区+滞涨三接入点:
       ①上沿/滞涨开反T ②下沿支撑放宽正T ③密集区内部不开新腿(inside_block可关)
     ml=SVM周频方向闸门(2026-11-13): {"pred": 1涨/0跌/None,
       "block_buy": None/"pt"(只禁正T)/"all"(正T+回补都禁), "block_sell": bool};
-      预测跌->禁买入类开腿(不接飞刀); 预测涨->可选禁反T卖出腿(保上行); 兜底永不闸"""
+      预测跌->禁买入类开腿(不接飞刀); 预测涨->可选禁反T卖出腿(保上行); 兜底永不闸
+    lunch_en(2026-11-23)=午盘重预测: 11:30后按上午形态平移hi1/缩放下午T量
+      (与实盘11:31 ttrade/lunch.py同源, 见lunch_shift)"""
     if ml and ml.get("mode") == "guide":      # 方向指导模式: 周频预测定本周T主方向
         p = ml.get("pred")
         ml = {"pred": p,
@@ -343,9 +363,34 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
     n_sell = n_buy = 0
     vw_pv = vw_v = 0.0
     lows = []
+    spike_peak = 0.0                              # 急拉两段式(2026-12-02): 当日峰顶
+    lunched = False                              # 午盘重预测是否已触发
+    am_bq = am_sq = 0                            # 上午(≤11:30)已成交买/卖股数
+    pm_lot = None                                # 午盘调整后的T量(None=未调整)
+    pm_shape = None                              # 午盘形态(None=数据不足/未触发)
+    pm_block_pt = False                          # down形态: 下午禁正T
+    pm_dev_need = None                           # v_recover形态: 正T门槛放宽值
     for i, b in enumerate(bars):
         t = hhmm(b)
         px = b["close"]
+        # ── 午盘重预测(2026-11-23): 11:30后首根bar, 按上午形态调hi1/正T门槛 ──
+        if lunch_en and not lunched and t > "11:30":
+            lunched = True
+            from ttrade import lunch as _lunch
+            am = [x for x in bars[:i] if hhmm(x) <= "11:30"]
+            plan, pm_lot, pm_shape = lunch_shift(plan, atr, am,
+                                                 lot_of(acct.shares))
+            pm_block_pt = bool(pm_shape == "down"
+                               and _lunch._V3_PT_BLOCK_DOWN)
+            pm_dev_need = (_lunch._V3_PT_DEV_VR
+                           if pm_shape == "v_recover" else None)
+            if pm_shape:
+                cn = {"up": "单边上涨", "v_recover": "探底回升",
+                      "down": "单边下跌", "flat": "窄幅震荡"}[pm_shape]
+                extra = " 下午禁正T" if pm_block_pt else (
+                    " 正T门槛放宽" if pm_dev_need else "")
+                print(f"    [午盘] {b['dt'][:10]} {acct.name}: {cn}"
+                      f" hi1→{plan['hi1']:.2f}{extra}")
         vw_pv += px * b["vol"]; vw_v += b["vol"]
         vwap = vw_pv / vw_v if vw_v else px
         late = t >= "14:40"                      # 14:40后不开新腿(只兜底平仓)
@@ -357,11 +402,31 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
         # ①高抛腿(反T卖出, 任何环境可卖): 高抛区 或 VWAP上乖离≥2%收阳
         #   新增: 滞涨形态(近n根5分钟高点不再抬高+最新收阴)且(触上沿 或 乖离≥stall_dev)
         #   ML闸门: 预测5日后涨(1)且block_sell -> 不开新卖出腿(持有等涨)
-        if (not late and not flat and n_sell < 2 and acct.yd >= 100
+        #   新增(2026-12-02): 盘中急拉高抛·两段式(镜像实盘ttrade_v3三通道):
+        #     第一段: 当日涨幅≥pct / VWAP乖离≥dev / N根脉冲≥min_pct 任一命中 -> 记当日峰顶
+        #     第二段: 峰顶回落≥back%才卖(回落确认) — 单边上涨日峰顶持续抬高不卖,
+        #     冲高回落日卖在顶部附近; 豁免flat平开弃做与ML预测涨禁反T(分钟级异尺度)
+        _sp = spike_cfg or {}
+        if spike_cfg and spike_peak > 0 and px >= spike_peak:
+            spike_peak = b["high"]                      # 峰顶持续抬升(单边上涨)
+        elif spike_cfg and spike_peak <= 0 and not late:
+            # 三通道: 当日涨幅 / 相对当日低点拉升(低开高走冲高回落, 2026-12-02场景) / 脉冲
+            day_low = min(x["low"] for x in bars[:i + 1])
+            _ch = (px / yd_close - 1 >= _sp.get("pct", 7.0) / 100.0
+                   or px / day_low - 1 >= _sp.get("low_pull", 7.5) / 100.0
+                   or (i >= _sp.get("bars", 4)
+                       and px / bars[i - _sp.get("bars", 4)]["open"] - 1
+                       >= _sp.get("min_pct", 99.0) / 100.0))
+            if _ch:
+                spike_peak = b["high"]                  # 首次命中: 开始记峰顶
+        spike = bool(spike_cfg and spike_peak > 0 and not late
+                     and (spike_peak - px) / spike_peak
+                     >= _sp.get("back", 1.5) / 100.0)   # 回落确认
+        if (not late and (not flat or spike) and n_sell < 2 and acct.yd >= 100
                 and not (chip_en and inside_block and inside)
-                and not (ml and ml.get("block_sell")
-                         and ml.get("pred") == 1)):
-            hot = (b["high"] >= plan["hi1"]
+                and (not (ml and ml.get("block_sell")
+                          and ml.get("pred") == 1) or spike)):
+            hot = (b["high"] >= plan["hi1"] or spike
                    or (dev >= VWAP_DEV and b["close"] > b["open"]))
             if not hot and chip_en and i >= 2 * stall_n - 1:
                 rec_bars = bars[i - stall_n + 1:i + 1]
@@ -371,11 +436,14 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
                         and b["close"] < b["open"]):
                     hot = bool(upper or dev >= stall_dev)
             if hot:
-                price = max(plan["hi1"], px)
-                q = acct.sell(b["dt"], min(lot_of(acct.shares), acct.yd),
-                              price, "新反T卖")
+                price = px if spike else max(plan["hi1"], px)  # 急拉按触发价卖(保守)
+                q = acct.sell(b["dt"], min(pm_lot or lot_of(acct.shares),
+                                           acct.yd), price, "新反T卖")
                 if q:
                     n_sell += 1
+                    spike_peak = 0.0               # 卖出后重置峰顶(新急拉周期可再触发)
+                    if t <= "11:30":
+                        am_sq += q
                     sold.append({"price": price, "qty": q,
                                  "fills": [False] * 3})
         # ②网格回补(核心动作): 未回补卖出腿分3档接回
@@ -399,18 +467,26 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
         # ③正T(超跌反弹确认): 非单边下跌/平开日, VWAP深乖离+企稳收阳
         #   新增: 触密集区下沿=强支撑, 乖离门槛放宽(VWAP_DEV -> support_dev)
         #   ML闸门: 预测跌(0)且block_buy -> 禁正T买入腿(不接飞刀)
+        #   午盘重预测(2026-11-23): 上午确认单边下跌 -> 下午禁正T(不接飞刀,
+        #   v3的one_way_dn只看竞价gap); 探底回升 -> 门槛放宽至support_dev
+        #   (回踩VWAP附近即买点, -2%深乖离在V型反转日下午难再出现)
         lows.append(b["low"])
         dev_need = support_dev if (chip_en and lower) else VWAP_DEV
+        if pm_dev_need is not None:
+            dev_need = min(dev_need, pm_dev_need)
         n_buy_max = 2 if (ml and ml.get("boost_buy")) else 1
         if (not late and not flat and not one_way_dn and n_buy < n_buy_max
+                and not pm_block_pt
                 and not (chip_en and inside_block and inside)
                 and not (ml and ml.get("pred") == 0 and ml.get("block_buy"))
                 and vwap and px / vwap - 1 <= -dev_need
                 and (len(lows) < 6 or min(lows[-3:]) >= min(lows[-6:-3]))
                 and b["close"] > b["open"]):
-            q = acct.buy(b["dt"], lot_of(acct.shares), px, "新正T")
+            q = acct.buy(b["dt"], pm_lot or lot_of(acct.shares), px, "新正T")
             if q:
                 n_buy += 1
+                if t <= "11:30":
+                    am_bq += q
                 bought.append({"price": px, "qty": q})
         # ④收盘兜底(反T闭合纪律): 14:45未回补卖出腿按现价买回
         if t >= "14:45":
@@ -423,26 +499,68 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
 
 
 def load_data(codes, m5_lmt=2400):
-    """拉5分钟K(尽量长)并切出完整交易日; 各策略共享同份数据"""
+    """拉5分钟K(尽量长)并切出完整交易日; 各策略共享同份数据
+    东财熔断时腾讯仅~7天, 天数不足用新浪源补1000根(≈21交易日)"""
     data = {}
     for c in codes:
         m5 = quotes.fetch_kline_bars(c, 5, m5_lmt) or []
-        cnt = defaultdict(int)
-        for b in m5:
-            cnt[b["dt"][:10]] += 1
-        days = sorted(d for d, n in cnt.items() if n >= 20)[1:]   # 首日不全丢弃
+
+        def _days(bars):
+            cnt = defaultdict(int)
+            for b in bars:
+                cnt[b["dt"][:10]] += 1
+            return sorted(d for d, n in cnt.items() if n >= 20)[1:]
+
+        days = _days(m5)
+        if len(days) < 15:
+            try:
+                m5s = quotes._fetch_kline_bars_sina(c, 5, 1000) or []
+                ds = _days(m5s)
+                if len(ds) > len(days):
+                    m5, days = m5s, ds
+            except Exception:
+                pass
         data[c] = {"m5": m5, "days": days}
     return data
 
 
 def run_backtest(codes, shares_map, cash0=57010.07, m5_lmt=2400,
-                 chip_cfg=None, data=None, run_old_too=True, ml_cfg=None):
+                 chip_cfg=None, data=None, run_old_too=True, ml_cfg=None,
+                 lunch_en=False, spike_cfg=None):
     """chip_cfg: {pct, days, float_mult, stall_n, stall_dev, support_dev,
     edge, inside_block}; None=当前v3基线(不启用筹码/滞涨)
     ml_cfg(2026-11-13): {block_buy: None/"pt"/"all", block_sell: bool};
-    None=不启用SVM方向闸门"""
+    None=不启用SVM方向闸门
+    lunch_en(2026-11-23): 午盘重预测开关(仅NEW策略生效)
+    spike_cfg(2026-12-02): {pct, dev, min_pct, bars} 盘中急拉高抛;
+    None=不启用(基线)"""
     data = data or load_data(codes, m5_lmt)
     all_days = sorted(set().union(*[set(d["days"]) for d in data.values()]))
+    # 大盘多日形态逐日回放(2026-12-02): 上证日K截至前一日(无未来函数), phase驱动急拉back
+    try:
+        idx_dk = quotes.fetch_kline_bars(config.REGIME_INDEX_ALIAS, 101, 300) or []
+    except Exception:
+        idx_dk = []
+
+    def _phase_of(d):
+        if len(idx_dk) < 20:
+            return "range"
+        hist = [b for b in idx_dk if b["dt"][:10] < d][-20:]     # 截至 d 前一日
+        if len(hist) < 20:
+            return "range"
+        cl = [float(b["close"]) for b in hist]
+        ret10 = cl[-1] / cl[-10] - 1
+        hi20, lo20 = max(cl), min(cl)
+        lo_idx = cl.index(lo20)
+        dist_from_lo = len(cl) - 1 - lo_idx
+        rebound = cl[-1] / lo20 - 1
+        if ret10 >= 0.05:
+            return "uptrend"
+        if ret10 <= -0.05:
+            return "downtrend"
+        if (3 <= dist_from_lo <= 10 and rebound >= 0.03):
+            return "rebound"
+        return "range"
     names = {"603169": "兰石重装", "600557": "康缘药业", "300207": "欣旺达",
              "600480": "凌云股份", "300455": "航天智装", "600879": "航天电子",
              "002009": "天奇股份", "600803": "新奥股份"}
@@ -451,6 +569,13 @@ def run_backtest(codes, shares_map, cash0=57010.07, m5_lmt=2400,
     carry = {}                                     # 新策略隔日正T腿
     stopped = {"OLD": set(), "NEW": set()}
     for d in all_days:
+        _ph = _phase_of(d)
+        spike_d = None
+        if spike_cfg:
+            spike_d = dict(spike_cfg)
+            spike_d["back"] = config.V3_SPIKE_BACK_BY_PHASE.get(
+                _ph, spike_cfg.get("back", config.V3_SPIKE_BACK))
+            spike_d["phase"] = _ph
         for c in codes:
             cd = data[c]
             if d not in cd["days"] or shares_map[c] <= 0:
@@ -490,6 +615,8 @@ def run_backtest(codes, shares_map, cash0=57010.07, m5_lmt=2400,
                               support_dev=chip_cfg["support_dev"] if chip_cfg else 0.015,
                               edge=chip_cfg["edge"] if chip_cfg else 0.006,
                               inside_block=chip_cfg["inside_block"] if chip_cfg else False,
+                              atr=base["atr"], lunch_en=lunch_en,
+                              spike_cfg=spike_d,
                               ml=({"pred": (ml_week_pred(c, d)
                                             if ml_cfg.get("mode") == "guide"
                                             else ml_pred(c, d)), **ml_cfg}
@@ -628,6 +755,88 @@ def sweep_ml(codes, shares_map, cash0=57010.07, m5_lmt=2400):
           f"{m0['sharpe']:.3f}")
 
 
+def sweep_lunch(codes, shares_map, cash0=57010.07, m5_lmt=2400):
+    """午盘重预测对比(2026-11-23): 当前v3基线 vs v3+午盘重预测(lunch on)
+    指标: 配对数/已回补胜率/净盈亏/费用/成交腿/日盈亏夏普"""
+    data = load_data(codes, m5_lmt)
+    res0, det0, days = run_backtest(codes, shares_map, m5_lmt=m5_lmt,
+                                    chip_cfg=None, data=data, run_old_too=False)
+    m0 = metrics(res0["NEW"], det0["NEW"], days)
+    print(f"基线(v3现状, 无午盘重预测): 配对{m0['n']}对 胜率{m0['win_rate']:.0f}% "
+          f"净盈亏{m0['pnl']:+,.2f} 费用{m0['fee']:,.2f} "
+          f"腿{m0['n_leg']} 夏普{m0['sharpe']:.3f}")
+    print("── 午盘重预测触发明细 ──")
+    res1, det1, _ = run_backtest(codes, shares_map, m5_lmt=m5_lmt,
+                                  chip_cfg=None, data=data, run_old_too=False,
+                                  lunch_en=True)
+    m1 = metrics(res1["NEW"], det1["NEW"], days)
+    print("── 对比结果 ──")
+    print("策略          | 配对 胜率   净盈亏      费用    腿  夏普")
+    print(f"v3基线        | {m0['n']:3d} {m0['win_rate']:3.0f}% "
+          f"{m0['pnl']:+10,.2f} {m0['fee']:8,.2f} {m0['n_leg']:3d} "
+          f"{m0['sharpe']:.3f}")
+    print(f"v3+午盘重预测 | {m1['n']:3d} {m1['win_rate']:3.0f}% "
+          f"{m1['pnl']:+10,.2f} {m1['fee']:8,.2f} {m1['n_leg']:3d} "
+          f"{m1['sharpe']:.3f}")
+    diff = m1["pnl"] - m0["pnl"]
+    print(f"净盈亏差: {diff:+,.2f} ({'午盘重预测增益' if diff >= 0 else '午盘重预测减损'})")
+    # 逐日对比(差异最大的日子)
+    diffs = [(d, sum(p["pnl"] for p in res1["NEW"].get(d, []))
+              - sum(p["pnl"] for p in res0["NEW"].get(d, []))) for d in days]
+    diffs = [(d, v) for d, v in diffs if abs(v) > 0.01]
+    if diffs:
+        print("── 逐日差异(仅列出非零日) ──")
+        for d, v in diffs:
+            print(f"  {d}: {v:+,.2f}")
+
+
+def sweep_spike(codes, shares_map, cash0=57010.07, m5_lmt=2400, grid=True):
+    """盘中急拉高抛对比/扫参(2026-12-02): 基线v3 vs v3+急拉(三通道两段式)
+    两段式: 三通道命中记峰顶 -> 峰顶回落≥back%才卖(back=0即立即卖)
+    grid=False: 基线 vs 立即卖(back=0) vs 回落确认(back=1.0) 三组对比
+    grid=True : pct×dev×脉冲×back 敏感性网格, 输出TOP榜单"""
+    data = load_data(codes, m5_lmt)
+    res0, det0, days = run_backtest(codes, shares_map, m5_lmt=m5_lmt,
+                                    chip_cfg=None, data=data, run_old_too=False)
+    m0 = metrics(res0["NEW"], det0["NEW"], days)
+    print(f"基线(v3现状, 无急拉): 配对{m0['n']}对 胜率{m0['win_rate']:.0f}% "
+          f"净盈亏{m0['pnl']:+,.2f} 费用{m0['fee']:,.2f} "
+          f"腿{m0['n_leg']} 夏普{m0['sharpe']:.3f}")
+    rows = []
+    combos = ([{"pct": 7.0, "dev": 3.0, "min_pct": 2.5, "bars": 4, "back": bk}
+              for bk in (0.0, 1.0)] if not grid
+              else [{"pct": p, "dev": d, "min_pct": m, "bars": 4, "back": bk}
+                    for p in (6.0, 7.0, 8.0)
+                    for d in (2.5, 3.0, 3.5)
+                    for m in (2.0, 2.5, 3.0)
+                    for bk in (0.5, 1.0, 1.5)])
+    for cfg in combos:
+        res, det, _ = run_backtest(codes, shares_map, m5_lmt=m5_lmt,
+                                   chip_cfg=None, data=data, run_old_too=False,
+                                   spike_cfg=cfg)
+        m = metrics(res["NEW"], det["NEW"], days)
+        rows.append((cfg, m))
+        mode = "立即卖" if cfg["back"] == 0 else f"回落{cfg['back']:.1f}%卖"
+        print(f"急拉[pct≥{cfg['pct']:.0f}% dev≥{cfg['dev']:.1f}% "
+              f"脉冲≥{cfg['min_pct']:.1f}% {mode}]: "
+              f"配对{m['n']} 胜率{m['win_rate']:.0f}% "
+              f"净{m['pnl']:+,.2f} 夏普{m['sharpe']:.3f}", flush=True)
+    rows.sort(key=lambda x: (-x[1]["pnl"], -x[1]["sharpe"]))
+    print(f"\n===== 急拉高抛TOP{min(10, len(rows))} (按净盈亏, 夏普次序) =====")
+    print("pct  dev  脉冲 back | 配对 胜率   净盈亏    费用   腿  夏普")
+    for cfg, m in rows[:10]:
+        print(f"{cfg['pct']:.0f}  {cfg['dev']:.1f}  {cfg['min_pct']:.1f}  "
+              f"{cfg['back']:.1f}  | "
+              f"{m['n']:3d} {m['win_rate']:3.0f}% {m['pnl']:+10,.2f} "
+              f"{m['fee']:8,.2f} {m['n_leg']:3d} {m['sharpe']:.3f}")
+    print(f"基线:              | {m0['n']:3d} {m0['win_rate']:3.0f}% "
+          f"{m0['pnl']:+10,.2f} {m0['fee']:8,.2f} {m0['n_leg']:3d} "
+          f"{m0['sharpe']:.3f}")
+    best = rows[0][1]["pnl"] - m0["pnl"]
+    verdict = "正增量, 可采用" if best > 0 else "无正增量, 需谨慎"
+    print(f"最优组净盈亏差: {best:+,.2f} ({verdict})")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--codes", default="603169,600557,300207,600480,300455,"
@@ -645,6 +854,12 @@ if __name__ == "__main__":
                     help="启用SVM方向闸门(预测跌禁正T, 默认档)")
     ap.add_argument("--ml-sweep", action="store_true", dest="ml_sweep",
                     help="SVM闸门组合扫参(基线vs全组合, 输出TOP榜单)")
+    ap.add_argument("--lunch", action="store_true",
+                    help="午盘重预测对比(基线vs 11:31午盘重预测, 见ttrade/lunch.py)")
+    ap.add_argument("--spike", action="store_true",
+                    help="盘中急拉高抛对比(基线vs 三通道默认7/3.0/2.5/4根)")
+    ap.add_argument("--spike-sweep", action="store_true", dest="spike_sweep",
+                    help="急拉高抛三通道敏感性扫参(pct×dev×脉冲, 输出TOP榜单)")
     args = ap.parse_args()
     codes = args.codes.split(",")
     shares_map = {c: 1000 for c in codes}
@@ -655,6 +870,12 @@ if __name__ == "__main__":
         sweep(codes, shares_map, m5_lmt=args.m5)
     elif args.ml_sweep:
         sweep_ml(codes, shares_map, m5_lmt=args.m5)
+    elif args.lunch:
+        sweep_lunch(codes, shares_map, m5_lmt=args.m5)
+    elif args.spike:
+        sweep_spike(codes, shares_map, m5_lmt=args.m5, grid=False)
+    elif args.spike_sweep:
+        sweep_spike(codes, shares_map, m5_lmt=args.m5, grid=True)
     else:
         chip_cfg = None
         if args.chip:

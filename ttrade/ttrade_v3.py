@@ -345,20 +345,45 @@ def v3_check(state, code, plan, q, now, dry=False, regime=None):
     p = q["price"]
     shares = pos["shares"]
     lot = account.lot_of(state, code, shares, plan.get("t_qty"))
-    if "sell_low" not in plan and "buy_low" not in plan:
+    # 数据获取上移(2026-12-02): 急拉判定需在"无T区计划"拦截前完成
+    td_bars = vote.bars_of_day(quotes.get_bars_1m(code) or [], td)
+    vwap, _ = vote.calc_vwap(td_bars) if td_bars else (None, None)
+    bars5 = vote.agg_bars(td_bars, 5) if td_bars else []
+    late = now.time() >= _hm(config.V3_LATE_GATE)
+    eod = now.time() >= _hm(config.V3_CLOSE_EOD)
+    dev = (p / vwap - 1) if vwap else 0.0            # 正T/通知文案用(急拉通道已不用)
+    # ── 盘中急拉高抛·两段式(2026-12-02回测定版: pct7+低点拉升6%+回落确认1.5%) ──
+    #    第一段: 当日涨幅≥SPIKE_PCT 或 现价相对当日低点拉升≥SPIKE_LOW_PULL -> 记当日峰顶
+    #    第二段: 峰顶回落≥SPIKE_BACK%才卖(回落确认) — 单边上涨日峰顶持续抬升不卖(防卖飞)
+    #    豁免: 无T区计划 / 平开弃做(flat) / ML预测涨禁反T(分钟级异尺度)
+    #    dev/脉冲通道经21日窗口回测为负贡献(单边日中途回调误触发), 已弃用
+    peak_st = state.setdefault("v3_spike_peak", {})
+    peak = peak_st.get(code) or 0.0
+    if getattr(config, "V3_SPIKE_SELL_EN", False) and not late and not eod:
+        _hi = q.get("high") or 0
+        if peak > 0 and _hi >= peak:
+            peak_st[code] = peak = _hi                 # 峰顶持续抬升(日内最高)
+        elif peak <= 0:
+            _lo = q.get("low") or 0
+            if ((q.get("pct") is not None
+                 and q["pct"] >= config.V3_SPIKE_PCT)
+                    or (_lo > 0 and p / _lo - 1
+                        >= config.V3_SPIKE_LOW_PULL / 100.0)):
+                peak_st[code] = peak = _hi or p       # 首次命中记峰顶
+    spike_back = config.V3_SPIKE_BACK_BY_PHASE.get(
+        (regime or {}).get("phase") or "range", config.V3_SPIKE_BACK)
+    spike = bool(getattr(config, "V3_SPIKE_SELL_EN", False) and peak > 0
+                 and not late and not eod
+                 and (peak - p) / peak >= spike_back / 100.0)   # 回落确认(随大盘形态)
+    if "sell_low" not in plan and "buy_low" not in plan and not spike:
         _note_idle(state, code, name, "无T区计划(未生成做T区间)", now)
-        return True                                  # 无T区计划, 无事可做
+        return True                                  # 无T区且无急拉, 无事可做
 
     # ── v3 SVM日频方向指导(2026-11-16改日频): 交易日9:00重训 ──
     #    1=预测涨(禁反T卖, 保上行) / 0=预测跌(禁正T+禁网格回补, 反T照卖) / None=无指导
     mlp = ml_guide.day_pred(code, td) if getattr(config, "V3_ML_EN", False) else None
 
     env = _env_of(state, code, plan, q, now)
-    td_bars = vote.bars_of_day(quotes.get_bars_1m(code) or [], td)
-    vwap, _ = vote.calc_vwap(td_bars) if td_bars else (None, None)
-    bars5 = vote.agg_bars(td_bars, 5) if td_bars else []
-    late = now.time() >= _hm(config.V3_LATE_GATE)
-    eod = now.time() >= _hm(config.V3_CLOSE_EOD)
     traded = False     # 本轮是否产生T动作(用于未成交原因记录)
 
     # ── ⓪ 昨日正T腿: 开盘出场(T+1已解禁, rollover已清today_bought) ──
@@ -453,7 +478,6 @@ def v3_check(state, code, plan, q, now, dry=False, regime=None):
     inside = bool(chip_en and z_lo and z_hi
                   and z_lo * (1 + edge) < p < z_hi * (1 - edge))  # 密集区内部
     ib = chip_en and config.V3_INSIDE_BLOCK    # 内部禁做(回测有害, 默认关)
-    dev = (p / vwap - 1) if vwap else 0.0
     stable = (len(bars5) < 6
               or min(b["low"] for b in bars5[-3:])
               >= min(b["low"] for b in bars5[-6:-3]))
@@ -461,16 +485,17 @@ def v3_check(state, code, plan, q, now, dry=False, regime=None):
     stall = chip_en and bool(bars5) and chip.stall_shape(bars5)    # 滞涨形态
 
     # ── ① 开卖出腿(反T): 高抛区 或 VWAP上乖离≥2%且5分钟收阳
-    #    新增: 滞涨形态且(触密集区上沿 或 乖离≥STALL_DEV)也开腿(涨不动先卖) ──
-    hot = ("sell_low" in plan and p >= plan["sell_low"])
+    #    新增: 滞涨形态且(触密集区上沿 或 乖离≥STALL_DEV)也开腿(涨不动先卖)
+    #    新增(2026-12-02): 盘中急拉高抛 — 平开弃做日急拉破例兑现(豁免flat/ML保上行) ──
+    hot = ("sell_low" in plan and p >= plan["sell_low"]) or spike
     if not hot and vwap and bars5:
         hot = (dev >= config.V3_VWAP_DEV and bull)
     stall_hot = (not hot and chip_en and stall and not (ib and inside)
                  and (upper or (vwap and dev >= config.V3_STALL_DEV)))
     if stall_hot:
         hot = True
-    if (hot and not late and not eod and not env["flat"]
-            and not (mlp == 1 and config.V3_ML_BLOCK_RT)   # v3: 预测涨周禁反T卖(保上行)
+    if (hot and not late and not eod and (not env["flat"] or spike)
+            and (not (mlp == 1 and config.V3_ML_BLOCK_RT) or spike)  # 急拉豁免ML保上行
             and not (ib and inside)              # 密集区内部禁做(默认关)
             and (not leg or leg.get("qty", 0) <= 0)     # 单活跃腿: 未闭合不开新腿
             and n_legs < config.V3_MAX_SELL
@@ -479,12 +504,19 @@ def v3_check(state, code, plan, q, now, dry=False, regime=None):
         qty = min(lot, avail)
         levels = " / ".join(account.fmt_price(p - k * env["sprd"])
                             for k in config.V3_GRID_K)
-        note = ("反T卖出(滞涨/密集区上沿兑现; " if stall_hot
-                else "反T卖出(") + f"网格回补计划: {levels})"
+        if spike:
+            head_note = (f"反T卖出(急拉高抛: 峰顶{account.fmt_price(peak)}回落"
+                         f"{spike_back:.1f}%兑现[{(regime or {}).get('phase') or 'range'}]; ")
+        elif stall_hot:
+            head_note = "反T卖出(滞涨/密集区上沿兑现; "
+        else:
+            head_note = "反T卖出("
+        note = head_note + f"网格回补计划: {levels})"
         rec = _do_sell(state, code, name, qty, p, note=note, tags="v3反T卖",
                        dry=dry)
         if rec or dry:                               # dry也建腿(便于观察后续回补计划)
             traded = True
+            peak_st.pop(code, None)                  # 卖出后重置峰顶(新急拉周期可再触发)
             leg = {"date": td, "name": name, "sell_price": p, "qty": qty,
                    "qty0": qty, "fills": [False] * 3, "n_legs": n_legs + 1}
             legs[code] = leg
@@ -495,11 +527,18 @@ def v3_check(state, code, plan, q, now, dry=False, regime=None):
             _notify_sell_open(state, code, name, q, leg, env, dry)
 
     # ── ③ 正T(超跌反弹确认): 非单边下跌/平开日, VWAP深乖离+企稳收阳, 隔日出
-    #    新增: 密集区下沿=强支撑, 触下沿时乖离门槛放宽(2%->SUPPORT_DEV) ──
+    #    新增: 密集区下沿=强支撑, 触下沿时乖离门槛放宽(2%->SUPPORT_DEV)
+    #    午盘重预测联动(2026-11-23, lunch 11:31写入state["lunch_shape"]):
+    #      上午确认单边下跌 -> 下午禁正T(不接飞刀, one_way_dn只看竞价gap)
+    #      探底回升 -> 乖离门槛放宽(V型反转日回踩VWAP附近即确认位买点) ──
     pt_today = bool(carry.get(code) and carry[code].get("date") == td)
     dev_need = config.V3_SUPPORT_DEV if (chip_en and lower) else config.V3_VWAP_DEV
+    lunch_shape = (state.get("lunch_shape") or {}).get(code)
+    if lunch_shape == "v_recover":
+        dev_need = min(dev_need, config.V3_LUNCH_PT_DEV_VR)
     if ("buy_low" in plan and not late and not eod
             and not env["flat"] and not env["one_way_dn"] and not pt_today
+            and not (lunch_shape == "down" and config.V3_LUNCH_PT_BLOCK_DOWN)
             and not (mlp == 0 and config.V3_ML_BLOCK_PT)   # v3: 预测跌周禁正T(不接飞刀)
             and not (ib and inside)              # 密集区内部禁做(默认关)
             and vwap and dev <= -dev_need and stable and bull
@@ -507,7 +546,9 @@ def v3_check(state, code, plan, q, now, dry=False, regime=None):
         rec = _do_buy(state, code, name, lot, p,
                       note=f"正T(超跌企稳: VWAP乖离{dev * 100:+.1f}%,"
                            f"{'密集区下沿支撑' if (chip_en and lower) else '标准阈值'}"
-                           f", 隔日开盘出场)",
+                           + (", 午盘探底回升放宽" if lunch_shape == "v_recover"
+                              and dev > -config.V3_VWAP_DEV else "")
+                           + f", 隔日开盘出场)",
                       tags="v3正T", dry=dry)
         if rec or dry:
             got = rec["qty"] if rec else lot

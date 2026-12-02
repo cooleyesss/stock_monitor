@@ -11,6 +11,7 @@ import datetime
 import math
 from ttrade import config_ttrade as config
 from common import notify
+from common import market
 
 VOTER_LABEL = {"zone": "锚定区间", "vwap": "VWAP", "boll": "布林",
                "rsi": "RSI", "mom": "动量", "macd": "MACD", "anom": "异动"}
@@ -375,26 +376,38 @@ def vote_anomaly(quote, bars_today):
 
 
 # ---------------- regime大盘门控 ----------------
-def regime_state(index_quote, index_bars_today):
-    """大盘择时(上证指数): 三态 good/neutral/bad, 每轮算一次全股共享
+def regime_state(index_quote, index_bars_today, index_dk=None):
+    """大盘择时(上证指数): 三态 good/neutral/bad + 多日形态phase(2026-12-02强化)
     bad: 指数≤-1.5% 或 (≤-0.8%且跌破指数分时均线VWAP) -> 低吸一票否决(高抛/止损不受限)
     good: ≥+0.8%且站上分时均线 -> 买方向阈值降REGIME_BONUS
+    phase(多日形态, 20日日K判定; 日K缺失=range降级):
+      uptrend   单边涨: 近10日累计≥+5%        -> 急拉高抛back放宽(防卖飞)
+      downtrend 单边跌: 近10日累计≤-5%
+      rebound   触底拉回: 20日低点出现在近3~10日内且回升≥3%(贴前高处冲高回落高发)
+      range     震荡: 其余(默认)
     指数数据缺失 -> neutral(降级不拦截, 与AI失败降级同哲学)"""
     if not index_quote:
-        return {"state": "neutral", "reason": "大盘数据缺失, 不拦截"}
+        return {"state": "neutral", "phase": "range",
+                "reason": "大盘数据缺失, 不拦截"}
     pct = index_quote.get("pct", 0) or 0
     p = index_quote.get("price")
     vwap, _ = calc_vwap(index_bars_today or [])
     below = vwap is not None and p is not None and p < vwap
+    # ── 多日形态(2026-12-02): 公共层market.index_phase单一来源(ttrade/quant共用) ──
+    phase = market.index_phase(index_dk)
+    _ph_cn = market.PHASE_CN
     if pct <= config.REGIME_BAD_PCT or (
             pct <= config.REGIME_BAD_VWAP_PCT and below):
         why = f"上证{pct:+.2f}%"
         if pct > config.REGIME_BAD_PCT:
             why += "(跌破分时均线)"
-        return {"state": "bad", "reason": why + ", 低吸暂缓"}
+        return {"state": "bad", "phase": phase,
+                "reason": f"{why}, 低吸暂缓[多日形态:{_ph_cn[phase]}]"}
     if pct >= config.REGIME_GOOD_PCT and not below:
-        return {"state": "good", "reason": f"上证{pct:+.2f}%站上分时均线"}
-    return {"state": "neutral", "reason": f"上证{pct:+.2f}%"}
+        return {"state": "good", "phase": phase,
+                "reason": f"上证{pct:+.2f}%站上分时均线[多日形态:{_ph_cn[phase]}]"}
+    return {"state": "neutral", "phase": phase,
+            "reason": f"上证{pct:+.2f}%[多日形态:{_ph_cn[phase]}]"}
 
 
 # ---------------- 引擎入口 ----------------

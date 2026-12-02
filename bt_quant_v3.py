@@ -358,6 +358,12 @@ def simulate(U, cal, V):
         return out
 
     isma = {20: _sma(20), 60: _sma(60)}
+    # 五态环境引擎(2026-11-23 方案一): mkt_gate="regime5"变体使用,
+    # STRONG/STABILIZE/RECOVERY放行, WEAK/OVERSOLD拦截(见lab/regime5.py)
+    REG5 = None
+    if V.get("mkt_gate") == "regime5":
+        from lab import regime5
+        REG5 = regime5.regime_series(ic)
     cash = CAPITAL
     pos, pend_buy, pend_sell = {}, [], set()
     last_sell, last_reb = {}, -999
@@ -549,7 +555,9 @@ def simulate(U, cal, V):
                         c["score"] += w["act"] * c["z_act"]
             cands.sort(key=lambda c: (c["extreme"], -c["score"]))
             gate_ok = True
-            if V.get("mkt_gate"):
+            if V.get("mkt_gate") == "regime5":
+                gate_ok = regime5.gate_ok_of(REG5[ti])
+            elif V.get("mkt_gate"):
                 gm = isma[V.get("gate_ma", 20)][ti]
                 gate_ok = gm is None or ic[ti] > gm
             max_new = min(Q.PICK_TOPK, Q.PICK_MAX_HOLD - n_busy)
@@ -639,6 +647,9 @@ def main():
     ap.add_argument("--scan", action="store_true",
                     help="R5全参数扫描: 图片全因子(bd/act/pos/cpos/lsb/lbm/"
                          "irank/btier)+brank权重档+策略参数(chand/r5/r20)+btier阈值")
+    ap.add_argument("--regime5", action="store_true",
+                   help="五态环境引擎三组对比(2026-11-23方案一): MA20基线 vs "
+                        "五态gate(lab/regime5.py) vs 无门控")
     args = ap.parse_args()
     global SIM_DAYS
     if args.days is not None:
@@ -679,7 +690,15 @@ def main():
         _v("S·btier0.5", w={"btier": 0.5}),
     ]
     # R3参数扰动: 权重0.25/0.75档 + btier_hot阈值8%/12%/15% + 因子组合
-    if args.perturb:
+    if args.regime5:
+        # 五态环境引擎三组对比(2026-11-23方案一): 同参数只换门控,
+        # gate_off历史结论-14.5%作下界参照(2026-11-19 R5轮C留档)
+        VARIANTS = [
+            _v("F0基线(MA20门控)"),
+            _v("G·regime5五态", gate="regime5"),
+            _v("G·gate_off无门控", gate=0),
+        ]
+    elif args.perturb:
         # R5轮C(2026-11-19, 多周期对比): 轮B赢家=chand降档(30日窗口chand1.0~1.5
         # 均-6.30% vs 基线-8.28%, 门槛/冷却不分化; gate_off=-14.5%门控证伪)
         # -> chand梯度+gate_off在120日/全窗口复验, 与30日结果合并出三周期对比表

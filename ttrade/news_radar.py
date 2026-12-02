@@ -71,9 +71,17 @@ def _json_of(text):
 
 
 def _codes_of_item(item):
-    """stockList关联码 -> 6位数字代码集合: '0.002126'->002126, '90.BK0579'板块忽略"""
-    return {s.split(".")[-1] for s in item["stockList"]
-            if "." in s and s.split(".")[-1].isdigit() and len(s.split(".")[-1]) == 6}
+    """stockList关联码 -> A股6位代码集合
+    只认 '0.'(深)/'1.'(沪) 命名空间; '105.'美股 '90.'板块 '150.'全球指数等
+    一律忽略(原实现按"末段6位数字"取码, 会把 150.013446 误当成A股013446)"""
+    out = set()
+    for s in item["stockList"]:
+        if "." not in s:
+            continue
+        ns, code = s.split(".", 1)
+        if ns in ("0", "1") and code.isdigit() and len(code) == 6:
+            out.add(code)
+    return out
 
 
 # ---------------- 盘中轮询(秒级告警) ----------------
@@ -155,6 +163,56 @@ def _alert_one(item, hits, dry):
 
 
 # ---------------- 8:45 隔夜汇总 ----------------
+# 本地降级排序用的词表(LLM总编失败时兜底)
+_GLOBAL_KW = ("英伟达", "黄仁勋", "纳指", "纳斯达克", "费城半导体", "标普", "道指",
+              "美联储", "鲍威尔", "美股", "美元指数", "A50", "台积电", "三星")
+_POLICY_KW = ("降准", "降息", "央行", "国务院", "证监会", "财政部", "发改委",
+              "关税", "制裁", "出口管制", "监管")
+
+
+def _rank_highlights(pool, top_n=None):
+    """跨批要点重排(2026-11-24 修复): 原实现按批追加后截断[:8], 只保留最早
+    2~3批(收盘后A股时段), 隔夜美股时段的重大事件(英伟达复职/纳指大涨)全被丢弃。
+    改为全量候选去重 -> 一次LLM总编按"对A股影响"重排 -> 失败回落本地关键词打分。
+    pool: [(HH:MM, 要点文本), ...]"""
+    top_n = top_n or getattr(config, "NEWS_HIGHLIGHT_TOP", 10)
+    seen, uniq = set(), []
+    for t, txt in pool:
+        txt = str(txt or "").strip()
+        if not txt:
+            continue
+        key = txt[:12]                    # 前12字近似去重(同事件跨批重复)
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append((t, txt))
+    if not uniq:
+        return []
+    # ① LLM总编: 全量候选一次重排(跨批公平比较, 不再先到先得)
+    if getattr(config, "NEWS_RANK_LLM", True) and len(uniq) > top_n:
+        cand = "\n".join(f"{i + 1}. {t} {txt}" for i, (t, txt) in enumerate(uniq))
+        j = _json_of(_llm(
+            "你是A股首席策略编辑。以下是隔夜全部要点候选(时间 内容)。\n"
+            f"【候选{len(uniq)}条】\n{cand}\n\n"
+            f"请挑选对今日A股影响最大的{top_n}条, 按重要性降序, 每条25字内, "
+            "只写事件本身(不要编号), 保留关键主体名称(公司/人物/机构)。"
+            "重要度优先顺序: ①全球市场剧变(美股/纳指/"
+            "英伟达等科技巨头/美联储)>②中国货币政策与监管>③行业重大催化。\n"
+            '严格只输出JSON(不要其他内容): {"highlights": ["..."]}', max_tokens=700))
+        hl = [str(x)[:40] for x in ((j or {}).get("highlights") or [])
+              if str(x).strip()]
+        if hl:
+            return hl[:top_n]
+    # ② 本地降级: 全球/政策词加权, 同分取更晚时段(隔夜美股时段更贴近开盘)
+    def _score(txt):
+        s = 3 if any(k in txt for k in _GLOBAL_KW) else 0
+        s += 2 if any(k in txt for k in _POLICY_KW) else 0
+        s += sum(1 for k in config.NEWS_KW_HOT if k in txt)
+        return s
+    ranked = sorted(reversed(uniq), key=lambda x: -_score(x[1]))
+    return [txt for _t, txt in ranked[:top_n]]
+
+
 def load_history():
     """按日累积的隔夜汇总档: {date: {stocks:{code:{score,hits,titles}}, sectors, highlights}}"""
     try:
@@ -208,6 +266,7 @@ def morning_brief(now, state, tplan, dry=False):
     # LLM分批打分(全部条目按批, 每批只要标题; 无LLM则降级仅持仓相关)
     batches = [items[i:i + config.NEWS_LLM_BATCH]
                for i in range(0, len(items), config.NEWS_LLM_BATCH)]
+    hl_pool = []                      # [(HH:MM, 要点)] 全量候选, 循环后统一重排
     for bi, bat in enumerate(batches):
         lines = [f"{it['showTime'][11:16]} {it['title']}" for it in bat]
         hold_txt = "、".join(f"{n}({c})" for c, n in sorted(names.items())) or "无"
@@ -239,8 +298,11 @@ def morning_brief(now, state, tplan, dry=False):
             old = rec["sectors"].setdefault(sname, {"dir": 0, "n": 0})
             old["dir"] = d
             old["n"] += (1 if isinstance(s, int) else int(s.get("n", 1) or 1))
-        rec["highlights"] += [str(x)[:40] for x in (j.get("highlights") or [])]
-    rec["highlights"] = rec["highlights"][:8]
+        hl_pool += [(bat[-1]["showTime"][11:16], str(x)[:40])
+                    for x in (j.get("highlights") or [])]
+    # 跨批要点重排(2026-11-24 修复): 不再"先到先得截断8条", 全量候选按
+    # 对A股影响重排, 隔夜美股时段大事(英伟达/纳指/美联储)不再被丢弃
+    rec["highlights"] = _rank_highlights(hl_pool)
     # 降级兜底: LLM没覆盖到的持仓相关条目按关键词补录
     for it in rel:
         c = next(iter(_codes_of_item(it) & holding), None)

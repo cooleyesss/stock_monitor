@@ -17,39 +17,6 @@ from core.indicators import build_ind
 from quant import estim
 
 
-def hot_boards(kind, lookback=None, scan=None, m=None, mom_min=None, deadline=None):
-    """热门板块: 先取当日涨幅榜前scan个, 再按板块指数N日动量复筛取前m个
-    返回 list[{bk,name,pct,amount,mom}]"""
-    lookback = lookback or config.PICK_LOOKBACK
-    scan = scan or config.PICK_BOARD_SCAN
-    m = m or config.PICK_BOARD_M
-    mom_min = config.PICK_BOARD_MOM_MIN if mom_min is None else mom_min
-    boards = quotes.fetch_board_list(kind, n=scan)
-    scored = []
-    for b in boards:
-        if deadline and time.time() > deadline:
-            print("[选股] 板块动量扫描超时, 提前结束")
-            break
-        try:
-            bars = quotes.fetch_board_bars(b["bk"], lmt=lookback + 60)
-        except Exception as e:
-            print(f"[选股] 板块K线获取失败 {b['bk']} {b['name']}: {e}")
-            continue
-        closes = [x["close"] for x in bars]
-        if len(closes) < lookback + 1 or closes[-1 - lookback] <= 0:
-            continue
-        mom = closes[-1] / closes[-1 - lookback] - 1
-        if mom < mom_min:
-            continue
-        scored.append({**b, "mom": mom})
-    scored.sort(key=lambda x: -x["mom"])
-    return scored[:m]
-
-
-def _board_kind_name(kind):
-    return "题材" if kind == "concept" else "行业"
-
-
 def _no_permission(code):
     """无交易权限板块: 科创板688/689 + 北交所(4/8开头, 920新号段)"""
     return code.startswith(tuple(config.PICK_EXCLUDE_PREFIX))
@@ -69,198 +36,31 @@ def _pass_hard(bars, name):
     return None
 
 
-def _trend_ok(bars, lookback):
-    """v2.1趋势入场门槛(与adaptive.decide的up_ok同口径) + 动量
-    返回 (up_ok, mom, close) 或 (False, None, None)"""
-    if len(bars) < max(config.PICK_MIN_BARS, lookback + 10):
-        return False, None, None
-    ind = build_ind(bars)
-    j = len(bars) - 1
-    closes = ind["close"]
-    ma20, ma5, ma10, ma60 = (ind["ma20"][j], ind["ma5"][j],
-                             ind["ma10"][j], ind["ma60"][j])
-    if None in (ma20, ma5, ma10) or ma60 is None or ma20 == 0:
-        return False, None, None
-    cl = closes[j]
-    up_reg = cl > ma20 and ma5 > ma10
-    ma20_up = ind["ma20"][j - 5] is not None and ma20 > ind["ma20"][j - 5]
-    mom = cl / closes[j - lookback] - 1
-    up_ok = up_reg and cl > ma60 and ma20_up and mom > config.PICK_MOM_MIN
-    return up_ok, mom, cl
-
-
-def _cooling(bars, last_sell, cooldown):
-    """按标的自身日K判断"距上次卖出不足cooldown交易日" """
-    if not last_sell:
+def _cooling(bars, last_sell_date, cooldown):
+    """卖出后cooldown个交易日内禁再入候选(2026-12-02补定义, 与engine买回冷却同语义)
+    bars: 该标的日K(取交易日序列); last_sell_date: 'YYYY-MM-DD'; 无日期/冷却<=0 -> 不冷却"""
+    if not last_sell_date or not cooldown or cooldown <= 0:
         return False
-    dates = [b["dt"][:10] for b in bars]
-    if last_sell not in dates:
-        return False        # 卖出日不在窗口内 -> 视为已过冷却期
-    return (len(dates) - 1 - dates.index(last_sell)) < cooldown
+    days = [b["dt"][:10] for b in bars if b["dt"][:10] > last_sell_date]
+    return len(days) < cooldown
 
 
 def select(held=None, cool_dates=None, lookback=None, topk=None, deadline=None):
-    """完整选股扫描
-    held: 当前持股代码集合(排除); cool_dates: {code: 上次卖出日}
-    返回 dict: {boards, cand_n, passing, picks, skip, note}
-      boards  热门板块 [{bk,name,kind,kind_cn,pct,amount,mom}]
-      passing 通过硬过滤+趋势门槛的候选(未做持仓/冷却排除)
-      picks   最终入选(已排除持仓/冷却, 按动量排序取TopK)
-    PICK_RESON_EN=True 时走短线共振模式(见文件末尾): 大盘regime+板块跑赢大盘
-    +个股短线适配过滤, 入选只代表入池, 入场交给adaptive.decide每日择机
-    """
-    lookback = lookback or config.PICK_LOOKBACK
-    topk = topk or config.PICK_TOPK
+    """智能选股入口(唯一生产管线, 2026-11-24 固定):
+    全市场行业板成分股 -> 硬过滤 + 趋势内回调门槛 -> 多因子z-score打分 -> TopK
+    held: 当前持股(排除); cool_dates: {code: 上次卖出日}(冷却期排除, 特别好机会可豁免)
+    lookback: 仅为调用兼容保留, 当前管线固定用120日跳段动量"""
     held = set(held or ())
     cool_dates = cool_dates or {}
+    topk = topk or config.PICK_TOPK
     if deadline is None:
-        deadline = time.time() + (config.PICK_V3_TIMEOUT if config.PICK_V3_EN
-                                  else config.PICK_TIMEOUT)
-    if config.PICK_V3_EN:
-        return _select_v3(held, cool_dates, topk, deadline)
-    if config.PICK_RESON_EN:
-        return _select_reson(held, cool_dates, lookback, topk, deadline)
-    boards = []
-    for kind in ("concept", "industry"):
-        for b in hot_boards(kind, lookback=lookback, deadline=deadline):
-            boards.append({**b, "kind": kind, "kind_cn": _board_kind_name(kind)})
-    boards.sort(key=lambda x: -x["mom"])
-
-    cands, seen = [], set()
-    skip = {config.PICK_EXCLUDE_NAME: 0, "ST": 0, "日K不足": 0, "低价": 0,
-            "流动性不足": 0, "行情失败": 0, "趋势未达标": 0, "冷却中": 0}
-    for b in boards:
-        if time.time() > deadline:
-            print("[选股] 成分股扫描超时, 提前结束")
-            break
-        try:
-            members = quotes.fetch_board_members(b["bk"], n=config.PICK_BOARD_TOPN)
-        except Exception as e:
-            print(f"[选股] 成分股获取失败 {b['bk']}: {e}")
-            continue
-        for mb in members:
-            if mb["code"] in seen:
-                continue
-            seen.add(mb["code"])
-            if _no_permission(mb["code"]):
-                # 无权限(科创板/北交所): 拉K线前直接剔除, 省请求
-                skip[config.PICK_EXCLUDE_NAME] += 1
-                continue
-            cands.append({**mb, "board_bk": b["bk"], "board_name": b["name"],
-                          "board_kind": b["kind"], "board_kind_cn": b["kind_cn"],
-                          "board_mom": b["mom"]})
-
-    passing = []
-    for c in cands:
-        if time.time() > deadline:
-            print("[选股] 个股扫描超时, 提前结束")
-            break
-        try:
-            bars = quotes.fetch_kline_bars_cached(
-                c["code"], klt=101, lmt=max(config.PICK_MIN_BARS + 10, lookback + 40))
-        except Exception as e:
-            skip["行情失败"] += 1
-            continue
-        why = _pass_hard(bars, c["name"])
-        if why:
-            skip[why] += 1
-            continue
-        up_ok, mom, cl = _trend_ok(bars, lookback)
-        if not up_ok:
-            skip["趋势未达标"] += 1
-            continue
-        passing.append({**c, "mom": mom, "close": cl, "bars": bars})
-
-    for p in passing:      # 极端连板标记(新华传媒/九阳式妖股): 排序方向看连板行情
-        p["extreme"] = _is_extreme(p["code"], p["bars"], p["mom"])
-        _attach_disp(p)
-    zt_on = limitup_market_on() if config.PICK_EXTREME_EN else False
-    _sort_passing(passing, zt_on)
-    picks = []
-    for p in passing:
-        if p["code"] in held:
-            continue
-        if _cooling(p["bars"], cool_dates.get(p["code"]), config.PICK_COOLDOWN):
-            skip["冷却中"] += 1
-            continue
-        picks.append(p)
-        if len(picks) >= topk:
-            break
-    return {"boards": boards, "cand_n": len(cands), "passing": passing,
-            "picks": picks, "skip": skip, "lookback": lookback}
+        deadline = time.time() + config.PICK_V3_TIMEOUT
+    return _select_v3(held, cool_dates, topk, deadline)
 
 
 def _limit_pct(code):
     """涨停幅度: 创业板/科创板20%, 其余10%(北交所/无权限标的已在前面剔除)"""
     return 0.198 if code[:3] in ("300", "301", "688", "689") else 0.098
-
-
-def _is_extreme(code, bars, mom):
-    """极端连板/妖股判定(2026-10-21 用户规则: 可入候选池但建仓不优先,
-    排序沉底; 优先近期趋势题材/行业标的)。满足任一即极端:
-      近PICK_EXTREME_LU_DAYS日涨停>=PICK_EXTREME_LU_CNT 或
-      N日动量>=PICK_EXTREME_MOM(短期垂直暴涨) 或 近5日累计涨幅>=PICK_EXTREME_R5"""
-    if not getattr(config, "PICK_EXTREME_EN", False):
-        return False
-    lp = _limit_pct(code)
-    w = bars[-(config.PICK_EXTREME_LU_DAYS + 1):]
-    lu = sum(1 for i in range(1, len(w))
-             if w[i]["close"] / w[i - 1]["close"] - 1 >= lp)
-    if lu >= config.PICK_EXTREME_LU_CNT:
-        return True
-    if mom is not None and mom >= config.PICK_EXTREME_MOM:
-        return True
-    if len(bars) >= 6 and bars[-1]["close"] / bars[-6]["close"] - 1 >= config.PICK_EXTREME_R5:
-        return True
-    return False
-
-
-def limitup_market_on():
-    """连板行情判定(2026-10-21 用户规则: 选股先看近期整体行情是否连板行情,
-    是则妖股/连板股优先, 否则极端沉底; 趋势股规则不受影响):
-    近PICK_ZTM_DAYS个交易日(按 weekday 近似)涨停池, 有效日>=3且
-    日均涨停家数>=PICK_ZTM_CNT 且 日均连板(>=2板)家数>=PICK_ZTM_LB -> True
-    接口失败/有效日不足 -> False(保守: 极端沉底)"""
-    days = []
-    d = datetime.date.today()
-    if not quotes.market_opened():           # 未开盘: 今日涨停池尚无数据, 从上一交易日起
-        d -= datetime.timedelta(days=1)
-    while len(days) < config.PICK_ZTM_DAYS:
-        if d.weekday() < 5:
-            days.append(d)
-        d -= datetime.timedelta(days=1)
-    stats = [quotes.fetch_zt_pool(x.strftime("%Y%m%d")) for x in days]
-    stats = [s for s in stats if s]
-    if len(stats) < 3:
-        return False
-    ac = sum(s["cnt"] for s in stats) / len(stats)
-    al = sum(s["lb"] for s in stats) / len(stats)
-    return ac >= config.PICK_ZTM_CNT and al >= config.PICK_ZTM_LB
-
-
-def _sort_passing(passing, zt_on):
-    """候选排序: 连板行情=妖股/连板优先(趋势股规则不变排其后); 非连板行情=极端沉底"""
-    if zt_on:
-        passing.sort(key=lambda x: (not x.get("extreme", False), -x["mom"]))
-    else:
-        passing.sort(key=lambda x: (x.get("extreme", False), -x["mom"]))
-
-
-_STYLE_BOARD_NAMES = ("ST股", "破净股", "低价股", "微盘股", "高送转", "次新股",
-                      "壳资源", "摘帽", "亏损股", "百元股")
-
-
-def _style_board(name):
-    """风格/情绪分类(昨日涨停_含一字/昨日连板/ST股等)不是真正的行业题材板块"""
-    return name.startswith("昨日") or name in _STYLE_BOARD_NAMES
-
-
-def _attach_disp(p):
-    """风格板来源的候选: 补真实行业标签用于展示(2026-10-21 用户: 昨日涨停不叫所属板块)"""
-    if _style_board(p.get("board_name", "")):
-        ind = quotes.fetch_stock_industry(p["code"])
-        if ind:
-            p["board_disp"] = f"{ind}({p['board_name']})"
 
 
 def _disp_board(p):
@@ -278,163 +78,6 @@ def brief_reason(p):
     return (f"{_disp_board(p)}{p['board_mom'] * 100:+.1f}%"
             f" | 个股动量{p['mom'] * 100:+.1f}%"
             + (" | ⚠连板极端" if p.get("extreme") else ""))
-
-
-# ---------------- 短线共振模式(2026-10-20 用户决策, PICK_RESON_EN=True 启用) ----------------
-# 与旧模式差异:
-#   板块复筛: 20日动量 -> 共振规则(板块近5日涨幅>0 且 跑赢上证同期 且 上证收盘>MA20)
-#   个股门槛: 硬过滤 + 短线适配(20日振幅/当日换手率) + 20日动量排序;
-#             不再要求个股已站上趋势(up_ok), 入选=入池, 入场交decide每日v2.2信号择机
-# 大盘弱势(收盘≤MA20)时整轮选股暂停, 资金留在池内等环境转好
-
-def market_regime():
-    """大盘regime(昨日收盘判定, 无未来函数): 上证收盘>MA20为可做多环境
-    返回 {"ok","r5","close","ma"} 或 None(行情失败)"""
-    w, n = config.PICK_RESON_MKT_MA, config.PICK_RESON_BK_DAYS
-    try:
-        bars = quotes.fetch_kline_bars(config.REGIME_INDEX_ALIAS, klt=101,
-                                       lmt=w + n + 10)
-    except Exception as e:
-        print(f"[选股] 指数日K获取失败: {e}")
-        return None
-    closes = [b["close"] for b in bars]
-    if len(closes) < max(n + 1, w):
-        return None
-    ma = sum(closes[-w:]) / w
-    return {"ok": closes[-1] > ma, "r5": closes[-1] / closes[-1 - n] - 1,
-            "close": closes[-1], "ma": ma}
-
-
-def resonant_boards(kind, mkt_r5, scan=None, m=None, deadline=None):
-    """共振板块: 当日涨幅榜前scan预筛 -> 板块指数近N日涨幅>下限 且 跑赢大盘同期
-    返回 list[{bk,name,pct,amount,r5,mom}] (mom=r5, 复用排序/展示字段)"""
-    scan = scan or config.PICK_BOARD_SCAN
-    m = m or config.PICK_BOARD_M
-    n = config.PICK_RESON_BK_DAYS
-    out = []
-    for b in quotes.fetch_board_list(kind, n=scan):
-        if deadline and time.time() > deadline:
-            print("[选股] 板块共振扫描超时, 提前结束")
-            break
-        try:
-            bars = quotes.fetch_board_bars(b["bk"], lmt=n + 5)
-        except Exception as e:
-            print(f"[选股] 板块K线获取失败 {b['bk']} {b['name']}: {e}")
-            continue
-        closes = [x["close"] for x in bars]
-        if len(closes) < n + 1 or closes[-1 - n] <= 0:
-            continue
-        r5 = closes[-1] / closes[-1 - n] - 1
-        if r5 <= config.PICK_RESON_BK_MIN or r5 <= mkt_r5:
-            continue
-        out.append({**b, "r5": r5, "mom": r5})
-    out.sort(key=lambda x: -x["r5"])
-    return out[:m]
-
-
-def _swing_ok(bars):
-    """短线适配: 近20日振幅(最高-最低)/最低 >= PICK_SWING_AMP_MIN(有波动才有短线空间)"""
-    w = bars[-20:]
-    hi = max(b["high"] for b in w)
-    lo = min(b["low"] for b in w)
-    if lo <= 0:
-        return False, 0.0
-    amp = (hi - lo) / lo
-    return amp >= config.PICK_SWING_AMP_MIN, amp
-
-
-def _select_reson(held, cool_dates, lookback, topk, deadline):
-    """短线共振选股主流程(返回结构与旧模式一致, 增mkt/reson字段)"""
-    skip = {config.PICK_EXCLUDE_NAME: 0, "ST": 0, "日K不足": 0, "低价": 0,
-            "流动性不足": 0, "行情失败": 0, "振幅不足": 0, "换手不足": 0,
-            "动量不足": 0, "冷却中": 0}
-    res = {"boards": [], "cand_n": 0, "passing": [], "picks": [], "skip": skip,
-           "lookback": lookback, "reson": True, "mkt": None}
-    mkt = market_regime()
-    res["mkt"] = mkt
-    if mkt is None:
-        res["note"] = "指数行情失败, 本轮选股取消"
-        return res
-    if not mkt["ok"]:
-        res["note"] = (f"大盘弱势(收盘{mkt['close']:.2f} ≤ MA{config.PICK_RESON_MKT_MA}"
-                       f"{mkt['ma']:.2f}), 共振选股暂停, 资金留池等待环境转好")
-        return res
-    boards = []
-    for kind in ("concept", "industry"):
-        for b in resonant_boards(kind, mkt["r5"], deadline=deadline):
-            boards.append({**b, "kind": kind, "kind_cn": _board_kind_name(kind)})
-    boards.sort(key=lambda x: -x["r5"])
-    res["boards"] = boards
-
-    cands, seen = [], set()
-    for b in boards:
-        if time.time() > deadline:
-            print("[选股] 成分股扫描超时, 提前结束")
-            break
-        try:
-            members = quotes.fetch_board_members(b["bk"], n=config.PICK_BOARD_TOPN)
-        except Exception as e:
-            print(f"[选股] 成分股获取失败 {b['bk']}: {e}")
-            continue
-        for mb in members:
-            if mb["code"] in seen:
-                continue
-            seen.add(mb["code"])
-            if _no_permission(mb["code"]):
-                skip[config.PICK_EXCLUDE_NAME] += 1
-                continue
-            cands.append({**mb, "board_bk": b["bk"], "board_name": b["name"],
-                          "board_kind": b["kind"], "board_kind_cn": b["kind_cn"],
-                          "board_mom": b["r5"]})
-    res["cand_n"] = len(cands)
-
-    passing = []
-    for c in cands:
-        if time.time() > deadline:
-            print("[选股] 个股扫描超时, 提前结束")
-            break
-        if c.get("turnover") is not None and c["turnover"] < config.PICK_SWING_TURN_MIN:
-            skip["换手不足"] += 1
-            continue
-        try:
-            bars = quotes.fetch_kline_bars_cached(
-                c["code"], klt=101, lmt=max(config.PICK_MIN_BARS + 10, lookback + 40))
-        except Exception:
-            skip["行情失败"] += 1
-            continue
-        why = _pass_hard(bars, c["name"])
-        if why:
-            skip[why] += 1
-            continue
-        ok, amp = _swing_ok(bars)
-        if not ok:
-            skip["振幅不足"] += 1
-            continue
-        _, mom, cl = _trend_ok(bars, lookback)      # 只取mom/cl; up_ok交decide每日择机
-        if mom is None or mom < config.PICK_MOM_MIN:
-            skip["动量不足"] += 1
-            continue
-        passing.append({**c, "mom": mom, "close": cl, "amp": amp, "bars": bars})
-    for p in passing:      # 极端连板标记: 排序方向看连板行情
-        p["extreme"] = _is_extreme(p["code"], p["bars"], p["mom"])
-        _attach_disp(p)
-    zt_on = limitup_market_on() if config.PICK_EXTREME_EN else False
-    _sort_passing(passing, zt_on)
-    res["zt_mkt"] = zt_on
-    res["passing"] = passing
-
-    picks = []
-    for p in passing:
-        if p["code"] in held:
-            continue
-        if _cooling(p["bars"], cool_dates.get(p["code"]), config.PICK_COOLDOWN):
-            skip["冷却中"] += 1
-            continue
-        picks.append(p)
-        if len(picks) >= topk:
-            break
-    res["picks"] = picks
-    return res
 
 
 # ---------------- v4 机构多因子模式(2026-11-18图片策略融合定版, PICK_V4_EN=True启用;

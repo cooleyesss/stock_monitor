@@ -15,6 +15,7 @@ import copy
 import datetime
 import config_quant as config
 from common import notify, quotes
+from common import market
 from core import adaptive
 from core.indicators import build_ind
 from quant import picker
@@ -150,11 +151,19 @@ def _advance(state, acct, code, bars, fills, dry, mkt_cl=None):
 
 
 def _mkt_gate(idx_bars, rep_date):
-    """v3大盘门控(与bt_quant_v3同口径): 上证收盘 vs SMA(PICK_V3_GATE_MA)
-    收盘>均线=放行新开仓; 数据缺失放行(fail-open, 同回测gm=None语义);
-    v3关闭或门控停用时恒放行(返回空说明文字)"""
+    """v3大盘门控: 五态引擎(quant/regime5.py, 2026-11-24)或MA20二值(回退模式)
+    五态: STRONG/STABILIZE/RECOVERY放行新开仓, WEAK/OVERSOLD拦截(回测286日
+    +224% vs 基线+134%, MDD同-16.2%, 详见quant/regime5.py文件头);
+    PICK_V3_GATE_REGIME5=False或引擎异常时回退MA20口径(与bt_quant_v3同源);
+    数据缺失放行(fail-open); v3关闭或门控停用时恒放行(返回空说明文字)"""
     if not config.PICK_V3_EN or not config.PICK_V3_GATE_MA:
         return True, ""
+    if getattr(config, "PICK_V3_GATE_REGIME5", False):
+        try:
+            from quant import regime5
+            return regime5.gate(idx_bars, rep_date)
+        except Exception as e:
+            print("[量化] 五态门控异常, 回退MA20门控:", e)
     w = config.PICK_V3_GATE_MA
     bars = [b for b in (idx_bars or []) if b["dt"][:10] <= (rep_date or "9999-99-99")]
     if len(bars) < w:
@@ -725,7 +734,7 @@ def _build_plans(state, bars_map, cal, rep_date):
             left = (config.PICK_COOLDOWN - (cal.index(rep_date) - cal.index(sd))
                     if cal and sd in cal and rep_date in cal else None)
             cool_names.append(a["name"] + (f"(剩{left}日)" if left and left > 0 else ""))
-    if cool_names:
+    if cool_names and config.PICK_COOLDOWN > 0:    # 冷却已取消(2026-12-02)则不显示
         rows.append([notify.colored("已清仓标的", config.C_GRAY),
                      notify.colored("⏸冷却", config.C_GRAY), "禁止买回", "-", "-", "-",
                      _br("、".join(cool_names),
@@ -739,6 +748,8 @@ def _build_plans(state, bars_map, cal, rep_date):
         if n_hold < config.PICK_MIN_HOLD:
             rb_txt = (f"持股{n_hold}只低于下限{config.PICK_MIN_HOLD}, "
                       f"下个交易日收盘后提前调仓补足(不等满{config.PICK_REBAL}日)")
+        elif config.PICK_REBAL <= 1:
+            rb_txt = "调仓日冷却已取消(2026-12-02), 每日收盘均可调仓"
         else:
             rb_txt = f"距下次调仓约{max(left_rb, 0)}个交易日"
     else:
@@ -801,9 +812,11 @@ def _sel_section_v3(sel, state):
         f"门槛未达{sk.get('门槛未达', 0)} 冷却中{sk.get('冷却中', 0)} | "
         f"门槛=趋势内回调(收盘>MA20/60且MA20上行, 120日跳段动量≥0, 乖离≤15%, "
         f"5日≤6%, 20日≤45%) | 打分=0.5×中期动量+1×短期反转+1×低波+0.5×回踩乖离 | "
-        f"冷却{config.PICK_COOLDOWN}日禁再买(特别好机会"
-        f"(分≥{config.PICK_HOT_V3_SCORE:.1f})可豁免) | "
-        f"选股池现金{state.get('pool_cash', 0.0):,.2f}元", config.C_GRAY)
+        + (f"冷却{config.PICK_COOLDOWN}日禁再买(特别好机会"
+           f"(分≥{config.PICK_HOT_V3_SCORE:.1f})可豁免) | "
+           if config.PICK_COOLDOWN > 0 else
+           "卖出后可立即再买(冷却已取消2026-12-02) | ")
+        + f"选股池现金{state.get('pool_cash', 0.0):,.2f}元", config.C_GRAY)
     return body
 
 
@@ -812,91 +825,7 @@ def _sel_section(sel, state):
     if not sel:
         return notify.sec("智能选股") + notify.colored(
             "本轮非调仓日或选股未启用(PICK_ENABLED)", config.C_GRAY)
-    if sel.get("v3"):
-        return _sel_section_v3(sel, state)
-    reson = sel.get("reson")
-    title = "智能选股·短线共振" if reson else "智能选股"
-    body = notify.sec(f"{title}({sel['rep_date']} 调仓"
-                      + (f"·{sel['trig_txt']}" if sel.get("trig_txt") else "") + ")")
-    if reson and sel.get("mkt"):
-        m = sel["mkt"]
-        regime = (f"大盘: 收盘{m['close']:.2f} {'>' if m['ok'] else '≤'} "
-                  f"MA20({m['ma']:.2f}), 近5日{m['r5'] * 100:+.2f}% → "
-                  + ("✅可做多环境" if m["ok"] else "⛔弱势暂停"))
-        body += notify.colored(regime, config.C_RED if m["ok"] else config.C_GREEN)
-    if sel.get("note"):
-        body += " " + notify.colored(sel["note"], config.C_GRAY)
-    if sel["boards"]:
-        mom_head = "板块5日涨幅" if reson else "20日动量"
-        body += notify.table(
-            ["类别", "热门板块", "当日涨幅", mom_head, "板块成交额"],
-            [[b["kind_cn"], b["name"], f"{b['pct']:+.2f}%",
-              notify.colored(f"{b['mom'] * 100:+.1f}%", config.C_RED),
-              f"{b['amount'] / 1e8:,.1f}亿"] for b in sel["boards"]])
-    elif reson:
-        body += notify.colored("无共振板块(板块5日涨幅>0且跑赢大盘)", config.C_GRAY)
-    rows = []
-    for p in sel["passing"][:6]:
-        inv = next((x for x in sel["invested"] if x["code"] == p["code"]), None)
-        r = [f"{p['name']}({p['code']})",
-             f"{p['board_kind_cn']}·{p['board_name']}",
-             f"{p['board_mom'] * 100:+.1f}%",
-             notify.colored(f"{p['mom'] * 100:+.1f}%", config.C_RED)]
-        if reson:
-            r.append(f"{p.get('amp', 0) * 100:.0f}%")
-        r.append(f"{p['close']:.3f}")
-        r.append(notify.colored(f"入池 {inv['alloc']:,.0f}元", config.C_RED)
-                 if inv else notify.colored("候选", config.C_GRAY))
-        rows.append(r)
-    if rows:
-        heads = ["候选股票", "所属板块", "板块涨幅", "个股20日动量"]
-        if reson:
-            heads.append("20日振幅")
-        heads += ["现价", "处理"]
-        body += notify.table(heads, rows)
-        if reson:
-            body += notify.colored("入池≠买入: 每日收盘按v2.2信号(趋势/超跌/冰点)择机入场, "
-                                   "退出=趋势腿破MA10", config.C_GRAY)
-    else:
-        body += notify.colored("无通过门槛的候选", config.C_GRAY)
-    # 手动观察池一节(有内容才展示)
-    wl = sel.get("watchlist") or []
-    if wl:
-        body += notify.table(
-            ["手动观察池", "备注", "处理"],
-            [[f"{w['name']}({w['code']})", w["note"] or "-",
-              notify.colored(
-                  next((f"入池 {x['alloc']:,.0f}元" for x in sel["invested"]
-                        if x["code"] == w["code"]), "已在管理中"), config.C_RED)]
-             for w in wl])
-    sk = sel["skip"]
-    stat = (f"候选{sel['cand_n']}只(已剔除无权限板块) | "
-            f"无权限(科创/北交){sk.get(config.PICK_EXCLUDE_NAME, 0)} "
-            f"ST{sk.get('ST', 0)} 日K不足{sk.get('日K不足', 0)} "
-            f"低价{sk.get('低价', 0)} 流动性不足{sk.get('流动性不足', 0)} "
-            f"行情失败{sk.get('行情失败', 0)} ")
-    if reson:
-        stat += (f"换手不足{sk.get('换手不足', 0)} 振幅不足{sk.get('振幅不足', 0)} "
-                 f"动量不足{sk.get('动量不足', 0)} ")
-    else:
-        stat += f"趋势未达标{sk.get('趋势未达标', 0)} "
-    stat += (f"冷却中{sk.get('冷却中', 0)} | "
-             f"选股池现金{state.get('pool_cash', 0.0):,.2f}元 "
-             f"(常规每{config.PICK_REBAL}个交易日调仓, 持股目标"
-             f"{config.PICK_MIN_HOLD}~{config.PICK_MAX_HOLD}只, "
-             f"卖出标的冷却{config.PICK_COOLDOWN}日禁再买, 特别好机会可豁免)")
-    body += notify.colored(stat, config.C_GRAY)
-    return body
-
-
-# v4因子展示定义: (字段key, 展示名, 权重key, 原始值格式)
-_V4_FACTS = (("m120", "中期动量", "mom", "{:+.0%}"),
-             ("mom20", "短期反转", "rev", "{:+.0%}"),
-             ("vol20", "低波动", "vol", "{:.1%}"),
-             ("bias", "回踩位置", "pull", "{:+.1%}"),
-             ("vr", "量比", "vr", "{:.2f}"))
-# v5六因子展示(2026-11-19 brank采纳): v4内核五因子原样 + 行业分位
-_V5_FACTS = _V4_FACTS + (("brank", "行业分位", "brank", "{:.0%}"),)
+    return _sel_section_v3(sel, state)
 
 
 def _zbar_html(z, half=30, vmax=2.5, h=9):
@@ -936,6 +865,15 @@ def _v4_pos_tag(e):
     if b <= 0.05:
         return "[回踩确认]"
     return "[中位]" if b <= 0.10 else "[近新高]"
+
+
+# 打分明细行: (候选原始值键, 因子名, 权重键, 原始值格式); 键与picker._zscore_v3/_zscore_v5一致
+_V4_FACTS = (("m120", "中期动量", "mom", "{:.2%}"),
+             ("mom20", "短期反转", "rev", "{:.2%}"),
+             ("vol20", "低波动", "vol", "{:.2%}"),
+             ("bias", "回踩位置", "pull", "{:.2%}"),
+             ("vr", "量比", "vr", "{:.2f}"))
+_V5_FACTS = _V4_FACTS + (("brank", "行业分位", "brank", "{:.2%}"),)
 
 
 def _scorecard(e):
@@ -1163,7 +1101,8 @@ def _mkt_env(state, idx_bars, rep_date):
         cl = [b["close"] for b in bars]
         env["idx"] = {"date": bars[-1]["dt"][:10], "close": cl[-1],
                       "ma10": _sma_last(cl, 10), "ma20": _sma_last(cl, 20),
-                      "ma60": _sma_last(cl, 60)}
+                      "ma60": _sma_last(cl, 60),
+                      "phase": market.index_phase(bars)}   # 多日形态(2026-12-02, 信息层)
     codes = [c for c, a in sorted(state["accounts"].items())
              if a["sh"] > 0 or a.get("pending")]
     if not codes:
@@ -1213,10 +1152,14 @@ def _mkt_env_section(env):
             d = idx["close"] - ma
             return notify.colored(f"{'▲' if d >= 0 else '▼'}{d:+.1f}",
                                   config.C_RED if d >= 0 else config.C_GREEN)
+        ph = idx.get("phase") or "range"
+        ph_col = {"uptrend": config.C_RED, "rebound": config.C_RED,
+                  "downtrend": config.C_GREEN, "range": config.C_GRAY}.get(ph, config.C_GRAY)
         s += notify.table(
-            ["指数", "收盘", "MA10", "MA20", "MA60"],
+            ["指数", "收盘", "MA10", "MA20", "MA60", "多日形态"],
             [[f"上证指数({idx['date']})", f"{idx['close']:.2f}",
-              _cmp(idx["ma10"]), _cmp(idx["ma20"]), _cmp(idx["ma60"])]])
+              _cmp(idx["ma10"]), _cmp(idx["ma20"]), _cmp(idx["ma60"]),
+              notify.colored(market.PHASE_CN.get(ph, ph), ph_col)]])
     else:
         s += notify.colored("大盘日K获取失败, 本节降级", config.C_GRAY)
     rows = env.get("rows") or []
@@ -1250,6 +1193,33 @@ def _prev_equity(state, rep_date):
         if e.get("date") != rep_date:
             return e
     return None
+
+
+def _equity_spark(state, cur_total, w=100, h=34):
+    """权益曲线迷你SVG(近60交易日, 日报视觉V2的KPI卡组件); 数据不足返回''
+    末点=当前总资产(当日权益尚未落盘时曲线实时补点), 红涨绿跌"""
+    eq = [x["total"] for x in (state.get("equity") or []) if x.get("total")]
+    if eq and eq[-1] == cur_total:
+        pts_v = eq[-59:]
+    else:
+        pts_v = eq[-58:] + [cur_total]
+    if len(pts_v) < 3:
+        return ""
+    lo, hi = min(pts_v), max(pts_v)
+    if hi <= lo:
+        return ""
+    pts = []
+    for i, v in enumerate(pts_v):
+        x = 2 + (w - 6) * i / (len(pts_v) - 1)
+        y = 3 + (h - 8) * (1 - (v - lo) / (hi - lo))
+        pts.append(f"{x:.1f},{y:.1f}")
+    color = config.C_RED if pts_v[-1] >= pts_v[0] else config.C_GREEN
+    lx, ly = pts[-1].split(",")
+    return (f"<svg width='{w}' height='{h}' viewBox='0 0 {w} {h}' "
+            f"style='display:block;margin-top:6px;'>"
+            f"<polyline points='{' '.join(pts)}' fill='none' stroke='{color}' "
+            f"stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/>"
+            f"<circle cx='{lx}' cy='{ly}' r='2.5' fill='{color}'/></svg>")
 
 
 def _idle_cash_reason(state, cal, rep_date, sel=None, menv=None):
@@ -1315,15 +1285,17 @@ def build_report(state, fills, last_closes, rep_date, sel=None, stale=None, plan
     if prev is not None and prev.get("total"):
         day_chg = total - prev["total"]
         day_pct = day_chg / prev["total"] * 100
-    body = notify.sec("账户概况") + notify.table(
-        ["策略总市值", "选股池现金", "账户总资产", "昨日总资产", "昨日环比", "累计费用"],
-        [[f"{quant_total:,.2f}", f"{pool:,.2f}",
-          notify.bold(f"{total:,.2f}"),
-          f"{prev['total']:,.2f}" if prev is not None and prev.get("total") else "-",
-          (notify.colored(f"{day_chg:+,.2f} ({day_pct:+.2f}%)",
-                          notify.pnl_color(day_chg))
-           if day_chg is not None else notify.colored("首日无对比", config.C_GRAY)),
-          f"{state.get('cum_fee', 0):,.2f}"]])
+    # 2026-11-23 日报视觉V2: 账户概况升级为KPI资产卡(大数字+今日涨跌胶囊+权益迷你曲线)
+    day_chip = (notify.chip(f"今日 {day_chg:+,.0f} ({day_pct:+.2f}%)",
+                            notify.pnl_color(day_chg))
+                if day_chg is not None else notify.chip("首日无对比"))
+    sub = f"策略市值 {quant_total:,.2f} · 选股池 {pool:,.2f}"
+    if prev is not None and prev.get("total"):
+        sub += f" · 昨日 {prev['total']:,.2f}"
+    sub += f" · 累计费用 {state.get('cum_fee', 0):,.2f}"
+    body = notify.sec("账户概况") + notify.kpi_card(
+        f"总资产 · {rep_date}", notify.bold(f"{total:,.2f}"),
+        day_chip, sub, _equity_spark(state, total))
     # 空仓资金理由(2026-11-10 用户需求): 现金留池超过一手门槛才解释(零头不占篇幅)
     if pool >= config.PICK_MIN_PRICE * config.LOT_MIN:
         body += notify.colored(

@@ -561,8 +561,6 @@ border-radius:8px;padding:10px 12px;color:#f0c89a;font-size:13px;margin:10px 0}
 <div id="tblt">__TBL_T__</div>
 <div id="tsum" class="note"></div>
 <div class="note">止损清仓/手动同步真实操作不走AI、不走投票, 纪律优先。</div>
-
-<h2>T腿配对明细 (总分: 个股合计 + 逐对明细, 时间正序)</h2>
 <div id="legs">__TBL_LEGS__</div>
 <div class="note">隔日T按“昨买价→今卖价”独立配对; 其余按当日FIFO配对; 未平腿按最新价浮动估值(未平T仓/未回补)。</div>
 

@@ -615,6 +615,15 @@ def build_eod_summary(state, prices, now):
             P.append(f"    {t['time'][:5]} {sd}{t['qty']}股 买{bp}→卖{sp} "
                      f"持仓{t.get('shares_before', '?')}→{t.get('shares_after', '?')}"
                      + (f" [{t['strat']}]" if t.get("strat") else ""))
+    P.append(f"汇总: 已回补T{fmt_pnl(realized_today)} | 未回补浮动: "
+             f"{fmt_pnl(floating_today)}元 | 费用: {fmt_amt(fee_today)}元 | "
+             f"今日净盈亏: {fmt_pnl(net_today)}元")
+    # T腿配对明细并入总览(2026-12-02用户需求: 独立标题不保留)
+    if leg_rows:
+        for nm, tg, bp, sp, qy, pn, stt, _tm in leg_rows:
+            P.append(f"{nm} [{tg}] 买{bp} 卖{sp} {qy}股 {fmt_pnl(pn)}元 ({stt})")
+    else:
+        P.append("无T腿")
     if idle:
         P.append("── 未成交原因(以下股票今日零成交) ──")
         for c, r in idle.items():
@@ -625,15 +634,6 @@ def build_eod_summary(state, prices, now):
             if l0[0] and l0[0] != f0[0]:
                 line += f" -> 收盘前: {l0[0]}"
             P.append(line)
-    P.append(f"汇总: 已回补T{fmt_pnl(realized_today)} | 未回补浮动: "
-             f"{fmt_pnl(floating_today)}元 | 费用: {fmt_amt(fee_today)}元 | "
-             f"今日净盈亏: {fmt_pnl(net_today)}元")
-    P.append("── 今日T腿配对(买价/卖价) ──")
-    if leg_rows:
-        for nm, tg, bp, sp, qy, pn, stt, _tm in leg_rows:
-            P.append(f"{nm} [{tg}] 买{bp} 卖{sp} {qy}股 {fmt_pnl(pn)}元 ({stt})")
-    else:
-        P.append("无T腿")
     if ai_line:
         P.append(ai_line)
     P.append(f"── 累计做T盈亏(自{state['init_date']}起, 含未回补浮动) ──")
@@ -701,6 +701,22 @@ def build_eod_summary(state, prices, now):
                          notify.colored(t.get("strat") or "", config.C_GRAY)])
         H.append(notify.table(
             ["时间", "方向", "股数", "买价", "卖价", "持仓变化", "T类"], rows))
+    H.append(notify.table(
+        ["已回补T合计", "未回补浮动", "费用", "今日净盈亏"],
+        [[notify.colored(fmt_pnl(realized_today), notify.pnl_color(realized_today)),
+          notify.colored(fmt_pnl(floating_today), notify.pnl_color(floating_today)),
+          fmt_amt(fee_today),
+          notify.colored(notify.bold(fmt_pnl(net_today)), notify.pnl_color(net_today))]]))
+    # T腿配对明细并入今日做T总览节(2026-12-02用户需求: 独立标题不保留)
+    if leg_rows:
+        H.append(notify.table(
+            ["股票", "类型", "买价", "卖价", "股数", "盈亏", "状态"],
+            [[nm, tg, bp, sp, str(qy),
+              notify.colored(notify.bold(fmt_pnl(pn)), notify.pnl_color(pn)),
+              notify.colored(stt, config.C_GRAY)]
+             for nm, tg, bp, sp, qy, pn, stt, _tm in leg_rows]))
+    else:
+        H.append("<div style='color:#bbbbbb;font-size:12px;'>今日无T腿</div>")
     if idle:
         irows = []
         for c, r in idle.items():
@@ -714,22 +730,6 @@ def build_eod_summary(state, prices, now):
                           notify.colored(last_txt, config.C_GRAY)])
         H.append(notify.sec("🔍 未成交原因(今日零成交股票)"))
         H.append(notify.table(["股票", "首次判定(时间)", "收盘前状态"], irows))
-    H.append(notify.table(
-        ["已回补T合计", "未回补浮动", "费用", "今日净盈亏"],
-        [[notify.colored(fmt_pnl(realized_today), notify.pnl_color(realized_today)),
-          notify.colored(fmt_pnl(floating_today), notify.pnl_color(floating_today)),
-          fmt_amt(fee_today),
-          notify.colored(notify.bold(fmt_pnl(net_today)), notify.pnl_color(net_today))]]))
-    H.append(notify.sec("🔗 今日T腿配对(买价/卖价)"))
-    if leg_rows:
-        H.append(notify.table(
-            ["股票", "类型", "买价", "卖价", "股数", "盈亏", "状态"],
-            [[nm, tg, bp, sp, str(qy),
-              notify.colored(notify.bold(fmt_pnl(pn)), notify.pnl_color(pn)),
-              notify.colored(stt, config.C_GRAY)]
-             for nm, tg, bp, sp, qy, pn, stt, _tm in leg_rows]))
-    else:
-        H.append("<div style='color:#bbbbbb;font-size:12px;'>今日无T腿</div>")
     if ai_line:
         H.append(f"<div style='color:#bbbbbb;font-size:12px;'>{ai_line}</div>")
     H.append(notify.sec(f"累积做T盈亏(自{state['init_date']}起, 含未回补浮动)"))

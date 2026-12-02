@@ -925,11 +925,15 @@ window.__qs_state={};
  if(M.idx){const I=M.idx;
   const cell=v=>v==null?'<span class="mut">-</span>':
    `<span class="${I.close>=v?'pos':'neg'}">${I.close>=v?'▲':'▼'}${(I.close-v).toFixed(1)}</span>`;
-  b+=`<table><tr><th>指数</th><th>收盘</th><th>MA10</th><th>MA20</th><th>MA60</th></tr>
+  const PH_CN={uptrend:'单边涨',downtrend:'单边跌',rebound:'触底拉回',range:'震荡'};
+  const ph=PH_CN[I.phase]||I.phase||'震荡';
+  const phCls=(I.phase==='uptrend'||I.phase==='rebound')?'pos':(I.phase==='downtrend'?'neg':'mut');
+  b+=`<table><tr><th>指数</th><th>收盘</th><th>MA10</th><th>MA20</th><th>MA60</th><th>多日形态</th></tr>
    <tr><td><b>上证指数</b> <span class="mut">${I.date}</span></td><td><b>${I.close.toFixed(2)}</b></td>
    <td>${I.ma10==null?'-':I.ma10.toFixed(1)+' '+cell(I.ma10)}</td>
    <td>${I.ma20==null?'-':I.ma20.toFixed(1)+' '+cell(I.ma20)}</td>
-   <td>${I.ma60==null?'-':I.ma60.toFixed(1)+' '+cell(I.ma60)}</td></tr></table>`;}
+   <td>${I.ma60==null?'-':I.ma60.toFixed(1)+' '+cell(I.ma60)}</td>
+   <td><span class="${phCls}"><b>${ph}</b></span></td></tr></table>`;}
  if(M.rows&&M.rows.length){
   b+='<table style="margin-top:10px"><tr><th>股票</th><th>所属行业</th><th>板块代码</th><th>板块收盘</th><th>板块MA20</th><th>板块5日动量</th><th>板块状态</th></tr>';
   for(const r of M.rows){
