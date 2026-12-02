@@ -8,10 +8,10 @@
 降级: bars数据失败 -> 技术票全弃权 -> zone满票时score=1.0直接通过(退化为旧策略不漏计划)
 """
 import datetime
-import math
 from ttrade import config_ttrade as config
 from common import notify
 from common import market
+from core import indicators
 
 VOTER_LABEL = {"zone": "锚定区间", "vwap": "VWAP", "boll": "布林",
                "rsi": "RSI", "mom": "动量", "macd": "MACD", "anom": "异动"}
@@ -35,118 +35,35 @@ def _vote(name, score, weight, reason, valid=True, veto=False):
             "reason": reason, "valid": bool(valid), "veto_buy": bool(veto)}
 
 
-# ---------------- 指标计算(纯函数) ----------------
-def bars_of_day(bars, day):
-    """取某交易日的bar切片(day='2026-10-13')"""
-    return [b for b in (bars or []) if b["dt"][:10] == day]
+# ---------------- 指标计算(纯函数; 公共实现在core/indicators.py, 下列为同名别名) ----------------
+bars_of_day = indicators.bars_of_day       # 取某交易日的分钟bar切片(day='2026-10-13')
 
 
 def calc_vwap(bars_today):
-    """当日VWAP与偏离σ: vwap=累计额/(累计量*100); σ=各bar典型价与vwap差的标准差
-    返回(vwap, sigma); 无量/数据不足返回(None, None)"""
-    if not bars_today:
-        return None, None
-    cv = sum(b["vol"] for b in bars_today)
-    ca = sum(b["amount"] for b in bars_today)
-    if cv <= 0 or ca <= 0:
-        return None, None
-    vwap = ca / (cv * 100.0)
-    devs = [(b["high"] + b["low"] + b["close"]) / 3.0 - vwap for b in bars_today]
-    mean = sum(devs) / len(devs)
-    sigma = math.sqrt(sum((d - mean) ** 2 for d in devs) / len(devs))
-    return vwap, sigma
+    """当日VWAP与偏离σ(公共实现core/indicators.vwap; 返回(vwap, sigma)或(None, None))"""
+    return indicators.vwap(bars_today)
 
 
 def calc_boll(closes, period=None, n=None):
     """布林带(1分钟收盘): 返回(mid, upper, lower, bw)或None(数据不足)"""
     period = period or config.BOLL_PERIOD
     n = n or config.BOLL_N
-    if len(closes) < period:
-        return None
-    seg = closes[-period:]
-    mid = sum(seg) / period
-    sd = math.sqrt(sum((c - mid) ** 2 for c in seg) / period)
-    upper, lower = mid + n * sd, mid - n * sd
-    bw = (upper - lower) / mid if mid > 0 else 0.0
-    return mid, upper, lower, bw
+    return indicators.boll(closes, period, n)
 
 
-def calc_rsi_1m(closes, period=6):
-    """1分钟RSI(Wilder平滑, 与quotes._rsi_series同算法), 返回最新值或None"""
-    if len(closes) < period + 2:
-        return None
-    k = 1.0 / period
-    ag = al = None
-    for i in range(1, len(closes)):
-        d = closes[i] - closes[i - 1]
-        g, l = max(d, 0.0), max(-d, 0.0)
-        ag = g if ag is None else g * k + ag * (1 - k)
-        al = l if al is None else l * k + al * (1 - k)
-    return 100.0 if al == 0 else 100.0 - 100.0 / (1.0 + ag / al)
-
-
-def day_high_low(bars_today):
-    """日内最高/最低"""
-    if not bars_today:
-        return None, None
-    return (max(b["high"] for b in bars_today),
-            min(b["low"] for b in bars_today))
-
-
-def _ema_last(values, n):
-    """EMA最新值; 数据不足返回None"""
-    if len(values) < n:
-        return None
-    e, k = None, 2.0 / (n + 1)
-    for v in values:
-        e = v if e is None else v * k + e * (1 - k)
-    return e
-
-
-def _ema_series(values, n):
-    """EMA完整序列(与quotes._ema_series同算法)"""
-    out, e, k = [], None, 2.0 / (n + 1)
-    for v in values:
-        e = v if e is None else v * k + e * (1 - k)
-        out.append(e)
-    return out
-
-
-def agg_bars(bars, k):
-    """把连续k根1分钟bar合成一根(k<=1原样返回): 开=首根开/高=最高/低=最低/收=末根收/量额累加
-    用于MACD降噪(MACD1M_AGG>1): 1分钟级金叉死叉抖动过频, 聚合后方向确认更稳"""
-    if not bars or k <= 1:
-        return bars
-    out = []
-    for i in range(0, len(bars), k):
-        seg = bars[i:i + k]
-        if not seg:
-            continue
-        out.append({"dt": seg[-1]["dt"], "open": seg[0]["open"],
-                    "close": seg[-1]["close"],
-                    "high": max(b["high"] for b in seg),
-                    "low": min(b["low"] for b in seg),
-                    "vol": sum(b.get("vol", 0.0) for b in seg),
-                    "amount": sum(b.get("amount", 0.0) for b in seg)})
-    return out
+calc_rsi_1m = indicators.rsi_last          # 1分钟RSI(Wilder), 默认period=6
+day_high_low = indicators.day_high_low     # 日内最高/最低
+_ema_last, _ema_series = indicators.ema_last, indicators.ema_series
+agg_bars = indicators.agg_bars             # k根1分钟bar聚合成一根
 
 
 def calc_macd_1m(bars_today, agg=None):
     """1分钟(或AGG分钟聚合)MACD: 返回{dif,dea,hist,pdif,pdea,phist}或None
     bar不足(需 SLOW+SIGNAL+2 根)返回None -> 调用方弃权"""
-    agg = config.MACD1M_AGG if agg is None else agg
-    if not bars_today:
-        return None
-    bars = agg_bars(bars_today, agg)
-    closes = [b["close"] for b in bars]
-    if len(closes) < config.MACD1M_SLOW + config.MACD1M_SIGNAL + 2:
-        return None
-    dif = [f - s for f, s in zip(_ema_series(closes, config.MACD1M_FAST),
-                                 _ema_series(closes, config.MACD1M_SLOW))]
-    dea = _ema_series(dif, config.MACD1M_SIGNAL)
-    hist = [d - s for d, s in zip(dif, dea)]
-    return {"dif": dif[-1], "dea": dea[-1], "hist": hist[-1],
-            "pdif": dif[-2], "pdea": dea[-2], "phist": hist[-2]}
+    return indicators.macd_1m(bars_today,
+                              config.MACD1M_AGG if agg is None else agg,
+                              config.MACD1M_FAST, config.MACD1M_SLOW,
+                              config.MACD1M_SIGNAL)
 
 
 # ---------------- 投票器 ----------------

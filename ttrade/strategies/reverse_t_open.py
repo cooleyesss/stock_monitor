@@ -1,0 +1,76 @@
+# -*- coding: utf-8 -*-
+"""反T开腿(卖昨仓): 高抛区 或 VWAP上乖离≥V3_VWAP_DEV且5分钟收阳
+  + 滞涨形态且(触密集区上沿 或 乖离≥V3_STALL_DEV)也开腿(涨不动先卖; V3_CHIP_STALL_EN=False时无效)
+  + 盘中急拉高抛(ctx.spike, 来自spike_sell) — 平开弃做日急拉破例兑现(豁免flat/ML保上行)
+限制: 尾盘闸后不开 / 单活跃腿(未闭合不开新腿) / 日上限V3_MAX_SELL / T+1可卖与T量≥1手 / 开腿冷却"""
+from core.strategy import Action, Strategy
+from ttrade import config_ttrade as config
+from ttrade.strategies import REGISTRY, base
+from ttrade import account
+
+
+def _hot(ctx):
+    """反T触发条件(急拉/高抛区/VWAP乖离/滞涨); 写回ctx.hot供未成交原因诊断"""
+    hot = ("sell_low" in ctx.plan and ctx.p >= ctx.plan["sell_low"]) or ctx.spike
+    if not hot and ctx.vwap and ctx.bars5:
+        hot = (ctx.dev >= config.V3_VWAP_DEV and ctx.bull)
+    stall_hot = (not hot and ctx.chip_en and ctx.stall and not (ctx.ib and ctx.inside)
+                 and (ctx.upper or (ctx.vwap and ctx.dev >= config.V3_STALL_DEV)))
+    if stall_hot:
+        hot = True
+    ctx.hot, ctx.stall_hot = hot, stall_hot
+    return hot, stall_hot
+
+
+@REGISTRY.register
+class ReverseTOpen(Strategy):
+    name, label, order = "reverse_t_open", "反T开腿", 60
+
+    def evaluate(self, ctx):
+        hot, stall_hot = _hot(ctx)
+        env = ctx.env
+        if not (hot and not ctx.late and not ctx.eod
+                and (not env["flat"] or ctx.spike)
+                and (not (ctx.mlp == 1 and config.V3_ML_BLOCK_RT) or ctx.spike)  # 急拉豁免ML保上行
+                and not (ctx.ib and ctx.inside)              # 密集区内部禁做(默认关)
+                and (not ctx.leg or ctx.leg.get("qty", 0) <= 0)     # 单活跃腿: 未闭合不开新腿
+                and ctx.n_legs < config.V3_MAX_SELL
+                and ctx.avail >= config.LOT_MIN and ctx.lot >= config.LOT_MIN
+                and ctx.is_cool("sell")):
+            return []
+        return [Action("SELL", side="SELL", qty=min(ctx.lot, ctx.avail), price=ctx.p,
+                       spike=ctx.spike, stall_hot=stall_hot)]
+
+    @staticmethod
+    def note(ctx, spike, stall_hot, levels):
+        if spike:
+            head_note = (f"反T卖出(急拉高抛: 峰顶{account.fmt_price(ctx.peak)}回落"
+                         f"{ctx.spike_back:.1f}%兑现[{ctx.regime.get('phase') or 'range'}]; ")
+        elif stall_hot:
+            head_note = "反T卖出(滞涨/密集区上沿兑现; "
+        else:
+            head_note = "反T卖出("
+        return head_note + f"网格回补计划: {levels})"
+
+    def execute(self, ctx, actions):
+        a = actions[0]
+        qty = a.qty
+        levels = " / ".join(account.fmt_price(ctx.p - k * ctx.env["sprd"])
+                            for k in config.V3_GRID_K)
+        rec = base.do_sell(ctx.state, ctx.code, ctx.name, qty, ctx.p,
+                           note=self.note(ctx, a.extra["spike"],
+                                          a.extra["stall_hot"], levels),
+                           tags="v3反T卖", dry=ctx.dry)
+        if rec or ctx.dry:                               # dry也建腿(便于观察后续回补计划)
+            ctx.traded = True
+            ctx.state.setdefault("v3_spike_peak", {}).pop(ctx.code, None)   # 卖出后重置峰顶
+            ctx.leg = {"date": ctx.td, "name": ctx.name, "sell_price": ctx.p,
+                       "qty": qty, "qty0": qty, "fills": [False] * 3,
+                       "n_legs": ctx.n_legs + 1}
+            ctx.state.setdefault("v3_legs", {})[ctx.code] = ctx.leg
+            ctx.state.setdefault("v3_last_open", {})[f"{ctx.code}|sell"] = \
+                ctx.now.strftime("%H:%M:%S")
+            print(f"[v3反T] {ctx.name} 卖出{qty}股@{account.fmt_price(ctx.p)} "
+                  f"开腿(n_legs={ctx.leg['n_legs']}), 网格回补[{levels}]")
+            base.notify_sell_open(ctx.state, ctx.code, ctx.name, ctx.q,
+                                  ctx.leg, ctx.env, ctx.dry)
