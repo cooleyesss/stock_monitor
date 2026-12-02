@@ -164,19 +164,13 @@ def _rebalance(state, rep_date, cal, dry, idx_bars=None, scan=None):
             a["last_date"] = rep_date
             a["pool"] = True
             a["src"] = t["src"]
-            if config.PICK_RESON_EN:
-                # 共振模式: 入选=入池等信号, 不直接挂单;
-                # 之后每日收盘由decide按v2.2(趋势/超跌/冰点)择机, 退出=趋势腿破MA10
-                a["pending"] = None
-            else:
-                a["pending"] = {"act": "BUY_TREND", "signal_date": rep_date,
-                                "o_checked": True, "reason": "选股入选"}
+            a["pending"] = {"act": "BUY_TREND", "signal_date": rep_date,
+                            "o_checked": True, "reason": "选股入选"}
             sel["invested"].append({"code": code, "name": t["name"], "src": t["src"],
                                     "alloc": alloc, "reason": t["reason"]})
             account.append_log(
                 f"{rep_date} {t['src']}入池 {t['name']}({code}): {t['reason']}; "
-                f"分配资金{alloc:,.2f}元, "
-                + ("待v2.2信号择机入场" if config.PICK_RESON_EN else "次日开盘买入"), dry=dry)
+                f"分配资金{alloc:,.2f}元, 次日开盘买入", dry=dry)
     btxt = (f"行业板块{sel.get('board_n', 0)}个(全市场)" if sel.get("v3")
             else f"热门板块{len(sel['boards'])}个")
     gtxt = (f", 门控{'放行' if gate_ok else '关闭(' + gate_txt + ')'}"

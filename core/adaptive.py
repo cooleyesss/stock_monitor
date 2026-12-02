@@ -407,7 +407,7 @@ def apply_fill(st, code, name, date, o, act, check_open=False, fee_fn=None):
             and o < act["need"]:
         return None                      # scalp开盘空间不足0.3ATR, 取消
     if a == "BUY_TREND":
-        frac = config.SCALE_FRAC1 if config.SCALE_IN_EN else 1.0
+        frac = 1.0                        # v2.4定版: 趋势腿一笔满仓(分批建仓v2.3已停用)
     else:
         frac = 0.5                        # scalp/冰点腿: 半仓
     q = int(st["cash"] * frac / o // 100 * 100)
@@ -424,8 +424,6 @@ def apply_fill(st, code, name, date, o, act, check_open=False, fee_fn=None):
     st["entry_px"] = o                   # v2.4: 不含费入场价(移动止盈浮盈档位用, 同回测entry)
     if a == "BUY_TREND":
         st["sh_tr"] = True
-        if config.SCALE_IN_EN:
-            st["add"] = st["cash"]     # v2.3: 剩余现金全部作为待加仓额度
     else:
         st["sh_tr"] = False
         st["sig_low"] = act.get("sig_low", 0.0)
