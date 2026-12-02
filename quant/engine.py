@@ -151,17 +151,16 @@ def _advance(state, acct, code, bars, fills, dry, mkt_cl=None):
 
 
 def _mkt_gate(idx_bars, rep_date):
-    """v3大盘门控: 五态引擎(quant/regime5.py, 2026-11-24)或MA20二值(回退模式)
+    """v3大盘门控: 五态引擎(common/market.regime5_gate, 2026-11-24)或MA20二值(回退模式)
     五态: STRONG/STABILIZE/RECOVERY放行新开仓, WEAK/OVERSOLD拦截(回测286日
-    +224% vs 基线+134%, MDD同-16.2%, 详见quant/regime5.py文件头);
+    +224% vs 基线+134%, MDD同-16.2%, 详见common/market.py文件头);
     PICK_V3_GATE_REGIME5=False或引擎异常时回退MA20口径(与bt_quant_v3同源);
     数据缺失放行(fail-open); v3关闭或门控停用时恒放行(返回空说明文字)"""
     if not config.PICK_V3_EN or not config.PICK_V3_GATE_MA:
         return True, ""
     if getattr(config, "PICK_V3_GATE_REGIME5", False):
         try:
-            from quant import regime5
-            return regime5.gate(idx_bars, rep_date)
+            return market.regime5_gate(idx_bars, rep_date)   # 公共大盘诊断(五态门控)
         except Exception as e:
             print("[量化] 五态门控异常, 回退MA20门控:", e)
     w = config.PICK_V3_GATE_MA
@@ -873,7 +872,7 @@ _V4_FACTS = (("m120", "中期动量", "mom", "{:.2%}"),
              ("vol20", "低波动", "vol", "{:.2%}"),
              ("bias", "回踩位置", "pull", "{:.2%}"),
              ("vr", "量比", "vr", "{:.2f}"))
-_V5_FACTS = _V4_FACTS + (("brank", "行业分位", "brank", "{:.2%}"),)
+_V5_FACTS = _V4_FACTS + (("brank", "行业分位", "brank", "{:.0%}"),)   # 分位取整(lab/v5_smoke口径)
 
 
 def _scorecard(e):

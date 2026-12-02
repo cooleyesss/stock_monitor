@@ -50,6 +50,16 @@ BT_EXCLUDE_CODES = set()    # 量化池回测的抛弃标的名单
 LAB_BASE_CASH = 0.0         # lab 盘前实验基准现金
 LAB_BASE_POS = {}           # lab 盘前实验基准持股 {code: 股数}
 LAB_BASE_COST = {}          # lab 盘前实验基准成本 {code: 成本价}
+IFIND_SKILL_DIR = None      # 同花顺iFinD技能脚本目录(common/ifind.py外呼用; None=ifind停用, 各兜底自动跳过)
+IFIND_TIMEOUT = 90          # ifind单次请求超时秒
+IFIND_MIN_INTERVAL = 1.5    # ifind相邻请求最小间隔秒(免费版限流严格, 实测连续请求即429)
+IFIND_UNIVERSE_TOPN = 300   # ifind兜底扫描宇宙: A股成交额排名前N(ifind单次最多返回100名, 按100分页)
+IFIND_UNIVERSE_PER_BK = 15  # ifind兜底扫描宇宙: 每个同花顺一级行业取成交额前N只
+
+# ---------------- 大盘诊断(公共策略, common/market.py) ----------------
+REGIME_BAD_PCT = -1.5       # 指数≤-1.5% -> ttrade低吸一票否决(高抛/止损不受限)
+REGIME_BAD_VWAP_PCT = -0.8  # 或(≤-0.8%且跌破指数分时均线VWAP)
+REGIME_GOOD_PCT = 0.8       # ≥+0.8%且站上分时均线 -> ttrade买方向阈值降REGIME_BONUS
 
 # ---------------- 交易费用 ----------------
 FEE_COMMISSION = 0.00025      # 佣金 万2.5

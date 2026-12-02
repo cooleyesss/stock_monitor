@@ -840,11 +840,38 @@ def market_opened(now=None):
     return now.weekday() < 5 and now.time() >= datetime.time(9, 30)
 
 
+def _ifind_universe():
+    """ifind兜底扫描宇宙(进程内只建一次): 东财板块接口故障时用
+    "A股成交额前N + 同花顺一级行业分组"重建; 未配置/失败返回None"""
+    if _IFIND_UNIVERSE[0] is None:
+        try:
+            from common import ifind          # 惰性导入: 不把外呼依赖带进行情层
+            u = ifind.universe()
+            if u["boards"]:
+                _IFIND_UNIVERSE[0] = u
+        except Exception as e:
+            print(f"[行情] ifind兜底宇宙构建失败: {e}")
+    return _IFIND_UNIVERSE[0]
+
+
+_IFIND_UNIVERSE = [None]
+
+
 def fetch_board_list(kind="concept", n=30):
     """板块榜(按当日涨幅降序): kind=concept(概念题材)/industry(行业板块)
-    返回 list[{bk,name,pct,amount,up,down}]; 仅供实况展示/预热(热点判定走板块指数动量)"""
+    返回 list[{bk,name,pct,amount,up,down}]; 仅供实况展示/预热(热点判定走板块指数动量)
+    行业板块取数降级链: 东财clist -> (失败/为空时)ifind成交额前N按同花顺行业分组
+    (bk形如'IFIND:电子', 成分由fetch_board_members从同一份宇宙取; ifind未配置则原样抛错)"""
     fs = "m:90+t:3" if kind == "concept" else "m:90+t:2"
-    _, diff = _clist(fs, "f3", n, "f12,f14,f3,f6,f104,f105")
+    try:
+        _, diff = _clist(fs, "f3", n, "f12,f14,f3,f6,f104,f105")
+    except Exception as e:
+        fb = _ifind_universe() if kind == "industry" else None
+        if fb is None:
+            raise
+        print(f"[行情] 东财板块列表失败({e}), 改用ifind兜底宇宙"
+              f"({len(fb['boards'])}个行业)")
+        return fb["boards"]
     out = []
     for d in diff:
         if not d.get("f12"):
@@ -853,6 +880,12 @@ def fetch_board_list(kind="concept", n=30):
                     "pct": _num(d.get("f3")) or 0.0,
                     "amount": _num(d.get("f6")) or 0.0,
                     "up": d.get("f104"), "down": d.get("f105")})
+    if not out and kind == "industry":
+        fb = _ifind_universe()
+        if fb:
+            print(f"[行情] 东财板块列表为空, 改用ifind兜底宇宙"
+                  f"({len(fb['boards'])}个行业)")
+            return fb["boards"]
     return out
 
 
@@ -861,7 +894,13 @@ def fetch_board_members(bk, n=15):
     2026-11-23 用户规则"选股取最后交易日数据": 东财f2实时价在盘前/停牌时为空
     (2026-11-18盘前宇宙为空的病根), 加请求f18昨收字段兜底——f2为空时
     price取昨收(=上一交易日收盘), 即选股宇宙永远拿得到最后交易日价格;
-    开盘后f2为正常实时价"""
+    开盘后f2为正常实时价
+    bk以'IFIND:'开头 = ifind兜底宇宙的行业, 直接取该行业成交额前n只(price无实时价记0,
+    选股硬过滤与打分只用日K, 不读该字段)"""
+    if str(bk).startswith("IFIND:"):
+        u = _ifind_universe()
+        ms = ((u or {}).get("members") or {}).get(bk) or []
+        return [dict(m) for m in ms[:n]]
     _, diff = _clist("b:" + bk, "f6", n,
                      "f12,f14,f2,f3,f6,f8,f9,f18,f23,f26")
     out = []

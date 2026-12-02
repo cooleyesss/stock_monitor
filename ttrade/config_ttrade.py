@@ -235,8 +235,6 @@ NEWS_KW_HOT = ("降准", "降息", "国务院", "发改委", "央行", "财政�
 NEWS_KW_GOOD = ("获批", "中标", "回购", "增持", "业绩预增", "收购", "重组", "签约")
 NEWS_KW_BAD = ("减持", "质押", "立案", "调查", "处罚", "退市", "预亏", "风波")
 
-# regime大盘择时(上证指数)
-REGIME_BAD_PCT = -1.5         # 指数≤-1.5% -> 低吸一票否决(高抛/止损不受限)
-REGIME_BAD_VWAP_PCT = -0.8    # 或(≤-0.8%且跌破指数分时均线VWAP)
-REGIME_GOOD_PCT = 0.8         # ≥+0.8%且站上分时均线 -> 买分加成
+# regime大盘择时(上证指数): 三态阈值REGIME_BAD_PCT/REGIME_BAD_VWAP_PCT/REGIME_GOOD_PCT
+# 属公共大盘诊断, 定义在config_common.py(经*导入可用); 本文件只留T专属参数
 REGIME_BONUS = 0.05           # good环境买方向阈值降低量

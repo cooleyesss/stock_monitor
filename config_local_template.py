@@ -14,6 +14,8 @@ DEEPSEEK_API_KEY = ""           # DeepSeek 平台 API Key
 # ---- 本机路径(按需覆盖) ----
 # CACHE_DIR = r"D:\你的缓存目录"                    # 运行期缓存, 默认项目内 data/cache/bt_tmp
 # T_PLAN_LEGACY_CSV = r"D:\t_plan.csv"             # 旧外部t_plan种子文件, 默认None(无种子)
+# IFIND_SKILL_DIR = r"C:\...\skills\ifind-finance-data-x.y.z"   # 同花顺iFinD技能脚本目录(含scripts/call-node.js)
+#                                                  # 默认None=ifind停用: 盘前预取跳过, 东财板块接口故障时不做兜底
 
 # ---- 剔除名单(按你实际持仓品种配置) ----
 # T_EXCLUDE_CODES = set()        # T模拟盘剔除: 不入持仓/不入估值/不做T
