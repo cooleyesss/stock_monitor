@@ -267,6 +267,78 @@ def new_leg_state(cash=0.0, shares=0, leg="trend"):
             "hmax": 0.0, "entry_px": 0.0}   # v2.4: 移动止盈基准/不含费入场价(与回测entry同口径)
 
 
+# ================= 进出场规则插槽(2026-12-02重构) =================
+# core不import任何业务子系统: 各子系统启动时把自己的进出场规则登记到这里(Rule子类),
+# decide按登记顺序依次询问, 首个给出决策者生效。quant的规则在 quant/strategies/exit_*.py
+EXIT_RULES, ENTRY_RULES = [], []
+
+
+class Rule:
+    """进出场规则基类: enabled(ctx)是否适用; evaluate(ctx)返回决策dict(含act)或None
+    决策dict的落账不在这里做 —— 引擎把decide结果挂为pending, 次日统一经apply_fill成交"""
+    name, label, order = "", "", 100
+
+    def enabled(self, ctx):
+        return True
+
+    def evaluate(self, ctx):
+        return None
+
+
+class _Block:
+    """哨兵: 终止本阶段后续规则(如保险丝/策略性禁入)"""
+
+    def __repr__(self):
+        return "<BLOCK>"
+
+
+BLOCK = _Block()
+
+
+def register(rule, phase="exit"):
+    """登记规则: phase='exit'(持仓阶段) / 'entry'(空仓阶段); 按order排序"""
+    rules = EXIT_RULES if phase == "exit" else ENTRY_RULES
+    if rule not in rules:
+        rules.append(rule)
+        rules.sort(key=lambda r: r.order)
+    return rule
+
+
+class Sig:
+    """单次收盘决策的上下文(只读输入 + 规则间共享槽位); j=以第j根日K收盘决策(j>=1)"""
+
+    def __init__(self, st, ind, bars, j, o, mkt_cl):
+        self.st, self.ind, self.bars, self.j = st, ind, bars, j
+        self.o, self.mkt_cl = o, mkt_cl
+        self.closes = ind["close"]
+        self.ma20, self.ma5, self.ma10 = ind["ma20"][j], ind["ma5"][j], ind["ma10"][j]
+        self.ma60, self.lo, self.mid = ind["ma60"][j], ind["lo"][j], ind["mid"][j]
+        self.rsi, self.atr = ind["rsi"][j], ind["atr"][j]
+        self.cl, self.pc = self.closes[j], bars[j]["close"]
+        self.ready = not (None in (self.ma20, self.ma5, self.ma10, self.lo,
+                                   self.mid, self.rsi, self.atr)
+                          or self.atr <= 0 or j < 10)
+        self.panic = False           # 共享槽位: 恐慌日标记(panic_fuse写, 超跌买入读)
+
+    @property
+    def up_reg(self):
+        return self.cl > self.ma20 and self.ma5 > self.ma10
+
+    @property
+    def ma20_up(self):
+        return self.ind["ma20"][self.j - 5] is not None \
+            and self.ma20 > self.ind["ma20"][self.j - 5]
+
+    @property
+    def mom10(self):
+        return self.cl / self.closes[self.j - 10] - 1
+
+    @property
+    def up_ok(self):
+        return (self.up_reg and self.ma60 is not None and self.cl > self.ma60
+                and self.ma20_up and self.mom10 > 0.02)
+
+
 def decide(st, ind, bars, j, o=None, mkt_cl=None):
     """以第j根日K收盘决策(j>=1), 返回次日开盘动作或None
     o=成交日(第j+1根)开盘价: replay/补跑时传入以做scalp入场空间确认(与回测一致);
@@ -274,128 +346,23 @@ def decide(st, ind, bars, j, o=None, mkt_cl=None):
     mkt_cl=指数(上证指数)收盘序列(与bars位置对齐, 长度一致才传入): v2.2冰点左侧判定用;
     None=该维度停用(与回测run_ps_stock的idx_cl=None行为一致)
     状态推进(hold_d/cool)在本函数内: 每根收盘恰好调用一次, 不得跳日/重复
-      持仓: hold_d先+1再判退出(趋势腿破MA10 / scalp止盈·止损(cool=3)·8日超时)
-      空仓: up_ok->BUY_TREND; 非up_reg且j>=20: cool递减, 否则保险丝+超跌/冰点左侧->BUY_SCALP
-    v3(2026-11-04回测重构, PICK_V3_EN=True): 趋势破位退出改吊灯止损(PICK_V3_EXIT="chand"
-    时: 22日最高收盘-k×ATR14, 与bt_quant_v3逐句同口径); 空仓不再由decide自动重入
-    (入场只走调仓日选股挂单, 卖出回款当日归集选股池)"""
-    closes = ind["close"]
-    ma20, ma5, ma10, ma60 = (ind["ma20"][j], ind["ma5"][j],
-                             ind["ma10"][j], ind["ma60"][j])
-    lo, mid, rsi, atr = ind["lo"][j], ind["mid"][j], ind["rsi"][j], ind["atr"][j]
-    cl, pc = closes[j], bars[j]["close"]
-    if None in (ma20, ma5, ma10, lo, mid, rsi, atr) or atr <= 0 or j < 10:
+      持仓: hold_d先+1再依次询问EXIT_RULES(趋势腿: 移动止盈/阶梯止损/吊灯或MA10; scalp腿: 止盈·止损·超时)
+      空仓: 依次询问ENTRY_RULES(quant登记: v3不自动重入 / 趋势站上买入 / 恐慌保险丝 / 超跌买入)
+    2026-12-02重构为薄编排: 具体规则在各子系统(quant/strategies/), core只定顺序与状态推进"""
+    ctx = Sig(st, ind, bars, j, o, mkt_cl)
+    if not ctx.ready:
         return None                      # 指标未就绪: 当日无动作(hold_d也不推进)
-    up_reg = cl > ma20 and ma5 > ma10
-    ma20_up = ind["ma20"][j - 5] is not None and ma20 > ind["ma20"][j - 5]
-    mom10 = cl / closes[j - 10] - 1
-    up_ok = up_reg and ma60 is not None and cl > ma60 and ma20_up and mom10 > 0.02
+    rules = EXIT_RULES if st["sh"] > 0 else ENTRY_RULES
     if st["sh"] > 0:
         st["hold_d"] += 1
-        if st["sh_tr"]:
-            # v2.4 阶梯移动止盈: 先吸收当日收盘入hmax, 再按浮盈档位带宽判定回撤清仓
-            # (与回测run_ps_stock dyn实现逐句同构: hmax=max(hmax,pc)先于trail判定)
-            if config.DYN_TRAIL_EN:
-                st["hmax"] = max(st.get("hmax", 0.0), pc)
-                ent = st.get("entry_px") or st.get("cost") or 0.0   # 不含费入场价优先
-                pf = (pc / ent - 1) if ent > 0 else 0.0
-                for _th, _t in config.DYN_TRAIL_TIERS:
-                    if pf >= _th:
-                        if st["hmax"] > 0 and pc <= st["hmax"] * (1 - _t):
-                            return {"act": "SELL",
-                                    "reason": "移动止盈%.0f%%" % (_t * 100),
-                                    "level": round(st["hmax"] * (1 - _t), 4)}
-                        break
-                # v2.5 阶梯止损: 按持仓最高浮盈取档(只上不下), 收盘破线清仓
-                # (与回测run_ps_stock dyn.stop_tiers逐句同构: pfh=hmax/ent-1, 取档后破线即卖)
-                if config.DYN_STOP_EN and ent > 0:
-                    pfh = st["hmax"] / ent - 1
-                    for _th, _ln in config.DYN_STOP_TIERS:
-                        if pfh >= _th:
-                            if pc < ent * _ln:
-                                return {"act": "SELL", "reason": "阶梯止损",
-                                        "level": round(ent * _ln, 4)}
-                            break
-            if config.PICK_V3_EN and config.PICK_V3_EXIT == "chand":
-                # v3吊灯止损(LeBeau, 与bt_quant_v3同口径): N日最高收盘-k×ATR14,
-                # 替代MA10紧退出(回测: MA10退出-6.5%~-11%/MDD-40%+, 吊灯+126%/MDD-11.6%);
-                # level供runner 14:30纪律重估(现价收回吊灯线上方则取消卖出)
-                n, k = config.PICK_V3_CHAND_N, config.PICK_V3_CHAND_K
-                if j >= n - 1 and atr:
-                    stop = max(closes[j - n + 1:j + 1]) - k * atr
-                    if cl < stop:
-                        return {"act": "SELL", "reason": "吊灯止损",
-                                "level": round(stop, 4)}
-            elif cl < ma10:
-                return {"act": "SELL", "reason": "趋势破位",
-                        "level": round(ma10, 4)}
-            # v2.3 分批建仓: 首笔后站上MA5 -> 次日开盘加仓剩余额度
-            if config.SCALE_IN_EN and st.get("add", 0) > 0 and cl > ma5:
-                return {"act": "BUY_ADD", "reason": "分批加仓"}
-        else:
-            if pc >= mid:
-                return {"act": "SELL", "reason": "止盈", "level": round(mid, 4)}
-            if pc <= st["sig_low"]:
-                st["cool"] = 3
-                return {"act": "SELL", "reason": "止损",
-                        "level": round(st["sig_low"], 4) if st["sig_low"] > 0 else None}
-            if st["hold_d"] >= 8:
-                return {"act": "SELL", "reason": "超时"}
-        return None
-    if config.PICK_V3_EN:
-        # v3: 空仓不自动重入 —— 入场只走调仓日选股挂单(与回测口径一致),
-        # 卖出回款当日由engine归集入选股池, 待调仓日重新分配
-        return None
-    if up_ok:
-        return {"act": "BUY_TREND", "reason": "趋势站上"}
-    if not up_reg and j >= 20:
-        if st["cool"] > 0:
-            st["cool"] -= 1
+    for r in rules:
+        if not r.enabled(ctx):
+            continue
+        d = r.evaluate(ctx)
+        if d is BLOCK:
             return None
-        # 突发保险丝: 恐慌日(暴跌/放量长阴)次日不接飞刀
-        yret = pc / bars[j - 1]["close"] - 1
-        v5a = sum(ind["vol"][j - 5:j]) / 5
-        panic = yret <= -0.07 or (v5a > 0 and ind["vol"][j] > 3 * v5a
-                                  and yret <= -0.04)
-        deep, why, sig = False, "", 0.0
-        # v2.2候选B: 日内恐慌V反(默认关: 回测网格全部负增量, 已否决留备查)
-        if config.PANIC_BUY_EN:
-            loj, pjc = bars[j]["low"], bars[j - 1]["close"]
-            if loj < pjc and loj / pjc - 1 <= config.PANIC_DROP:
-                rec = (pc - loj) / (pjc - loj)
-                if rec >= config.PANIC_RECOVER and v5a > 0 \
-                        and ind["vol"][j] >= config.PANIC_VOLX * v5a \
-                        and (o is None or (o - loj) >= 0.3 * atr):
-                    deep, why, sig = True, "恐慌V反", loj
-        if not deep and not panic:
-            deep = cl > lo and bars[j]["low"] < lo and rsi < 40
-            if not (pc > bars[j]["open"]):
-                deep = False
-            if (cl / closes[j - 5] - 1) < -0.12:
-                deep = False
-            if deep and o is not None and (o - bars[j]["low"]) < 0.3 * atr:
-                deep = False                 # 开盘距信号低点不足0.3ATR, 放弃(与回测同式)
-            if deep:
-                why, sig = "超跌", bars[j]["low"]
-            # v2.2规则A: 市场连续冰点+个股超卖未崩 -> 左侧半仓(受保险丝约束)
-            if not deep and config.ICE_LEFT_EN and mkt_cl:
-                k0 = j - config.ICE_MKT_DAYS
-                mkt_ice = False
-                if k0 >= 0:
-                    dn = sum(1 for k in range(k0 + 1, j + 1)
-                             if mkt_cl[k] < mkt_cl[k - 1])
-                    cum = mkt_cl[j] / mkt_cl[k0] - 1
-                    mkt_ice = dn >= config.ICE_MKT_DAYS \
-                        or cum <= config.ICE_MKT_DROP
-                stk_ok = (rsi < config.ICE_RSI
-                          and (cl / closes[j - 5] - 1) >= config.ICE_STK_DROP5
-                          and pc < bars[j - 1]["close"])
-                if mkt_ice and stk_ok \
-                        and (o is None or (o - bars[j]["low"]) >= 0.3 * atr):
-                    deep, why, sig = True, "冰点左侧", bars[j]["low"]
-        if deep:
-            return {"act": "BUY_SCALP", "reason": why, "sig_low": sig,
-                    "need": round(sig + 0.3 * atr, 4)}
+        if d:
+            return d
     return None
 
 

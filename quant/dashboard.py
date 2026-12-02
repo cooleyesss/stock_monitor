@@ -127,47 +127,31 @@ def _stock_payload(code, a, bars, ops, rep_date):
 
 
 # ============================== 回测数据(本地缓存, 失败降级None) ==============================
-_BT_CACHE = [None]
+_BT_CACHE = [None]              # 回测看板数据(进程内缓存一次)
+_BT_PROVIDER = [None]          # 回测数据提供方: 由顶层入口注入 backtest.daily.dashboard_payload
+                               # (依赖方向: backtest在quant之上, quant不得直接import backtest)
+
+
+def set_backtest_provider(fn):
+    """登记回测数据提供方(入口脚本调用: quant_daily.py / lab/reissue_report.py)"""
+    _BT_PROVIDER[0] = fn
+    _BT_CACHE[0] = None
 
 
 def _backtest_payload():
-    """跑回测取看板数据(缓存窗口, 纯本地缓存<1秒); 任何异常返回None, 页面降级为纯实盘"""
+    """取回测看板数据(纯本地缓存<1秒); 未登记提供方或任何异常返回None, 页面降级为纯实盘"""
     if _BT_CACHE[0] is not None:
         return _BT_CACHE[0]
+    if _BT_PROVIDER[0] is None:
+        return None
     try:
-        from backtest import daily as bt
-        uni = bt.load_universe()
-        codes = sorted(bt.POOL)
-        days = [b["dt"] for b in uni[codes[0]]["bars"]]
-        capital = bt.BT_CAPITAL
-        layers = {}
-        for lyr in ("bh", "hold", "trend", "rot"):
-            layers[lyr] = bt.run_bt(uni, bt.BASE_P, lyr, capital)
-        stocks = {c: {"name": bt.POOL[c],
-                      "days": [x["dt"] for x in uni[c]["bars"]],
-                      "open": [x["open"] for x in uni[c]["bars"]],
-                      "close": [x["close"] for x in uni[c]["bars"]],
-                      "high": [x["high"] for x in uni[c]["bars"]],
-                      "low": [x["low"] for x in uni[c]["bars"]]} for c in codes}
-        rob = bt.sweep_rot(uni, capital, 10)
-        ps = bt.per_stock_bt(uni, capital)
-        cand = {k: v["return"] for k, v in layers.items() if k != "bh"}
-        bk = max(cand, key=cand.get)
-        payload = {
-            "days": days, "capital": capital, "best": bk,
-            "layers": {k: {"return": v["return"], "final": v["final_asset"],
-                           "mdd": v["mdd"], "trades": v["n_trades"],
-                           "fees": v["fees"], "n_stop": v.get("n_stop", 0),
-                           "equity": v["equity"], "ops": v["ops"],
-                           "monthly": bt.monthly_returns(v)}
-                       for k, v in layers.items()},
-            "stocks": stocks, "rob": rob, "per_stock": ps,
-        }
+        payload = _BT_PROVIDER[0]()
         _BT_CACHE[0] = payload
         return payload
     except Exception as e:
         print("[dashboard] 回测数据获取失败, 降级为纯实盘页:", e)
         return None
+
 
 
 # ============================== 当日持仓变化(昨收→开盘成交→收盘) ==============================

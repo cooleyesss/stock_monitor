@@ -205,40 +205,15 @@ def _select_v3(held, cool_dates, topk, deadline):
     res = {"v3": True, "boards": [], "board_n": 0, "cand_n": 0, "passing": [],
            "picks": [], "skip": skip, "lookback": config.PICK_V3_MOM_SPAN}
     boards = None
-    for _retry in range(3):                     # 板块列表间歇性失败/空返回, 重试3次
-        try:
-            bs = quotes.fetch_board_list("industry", n=95)
-            if bs:
-                boards = bs
-                break
-            err = "行业板块列表为空"
-        except Exception as e:
-            err = str(e)
-        if _retry == 2:
-            res["note"] = f"行业板块列表获取失败: {err}"
-            return res
-        time.sleep(2)
+    cands = []
+    # 扫描宇宙(行业板->成分股)已拆为独立插件 quant/strategies/universe.py(逐字迁出, 逻辑未改)
+    from quant.strategies import universe
+    u = universe.scan_boards(skip, deadline)
+    if u["boards"] is None:
+        res["note"] = u["note"]
+        return res
+    boards, cands = u["boards"], u["cands"]
     res["board_n"] = len(boards)
-    cands, seen = [], set()
-    for b in boards:
-        if time.time() > deadline:
-            print("[选股] 行业板成分扫描超时, 提前结束")
-            break
-        try:
-            members = quotes.fetch_board_members(b["bk"], n=15)
-        except Exception as e:
-            print(f"[选股] 成分股获取失败 {b['bk']} {b['name']}: {e}")
-            continue
-        for mb in members:
-            if mb["code"] in seen:
-                continue
-            seen.add(mb["code"])
-            if _no_permission(mb["code"]):
-                skip[config.PICK_EXCLUDE_NAME] += 1
-                continue
-            cands.append({**mb, "board_bk": b["bk"], "board_name": b["name"],
-                          "board_kind": "industry", "board_kind_cn": "行业",
-                          "board_mom": 0.0})   # v3无板块动量概念(兼容展示字段)
     res["cand_n"] = len(cands)
 
     v5s = config.PICK_V5_EN and config.PICK_V5_SCORE_EN   # v5打分(brank)开关

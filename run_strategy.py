@@ -89,7 +89,43 @@ def _run_ttrade(inst, args):
 
 
 def _run_quant(inst, args):
-    raise SystemExit("quant策略插件拆分见重构阶段3")
+    """quant插件单独评估: 进出场规则(逐子账户按最新日K评估) / 流程阶段(只评估不执行)"""
+    import config_quant as config
+    from core import adaptive
+    from core.indicators import build_ind
+    from common import quotes
+    from quant import account
+    from quant.strategies import context as qctx
+    state = account.load_state()
+    now = _now(args)
+    ctx = qctx.Ctx(state, True, now)
+    try:
+        ctx.idx_bars = quotes.fetch_kline_bars(config.REGIME_INDEX_ALIAS, klt=101, lmt=120) or []
+        ctx.cal = [b["dt"][:10] for b in ctx.idx_bars]
+    except Exception as e:
+        print(f"指数日K获取失败(门控/日历不可用): {e}")
+    if isinstance(inst, adaptive.Rule):
+        for code, acct in sorted(state["accounts"].items()):
+            bars = quotes.fetch_kline_bars(code, klt=101, lmt=120) or []
+            if len(bars) < 2:
+                print(f"  {acct['name']}({code}): 日K不足")
+                continue
+            sig = adaptive.Sig(acct, build_ind(bars), bars, len(bars) - 1, None, None)
+            if not inst.enabled(sig):
+                print(f"  {acct['name']}({code}): 不适用(持股{acct['sh']} "
+                      f"{'趋势腿' if acct['sh_tr'] else 'scalp腿'})")
+                continue
+            d = inst.evaluate(sig)
+            d = None if d is adaptive.BLOCK else d
+            print(f"  {acct['name']}({code}): "
+                  + (f"{d['act']} {d.get('reason', '')}" if d else "无信号"))
+        return
+    ctx.rep_date = args.date or (ctx.cal[-1] if ctx.cal else now.date().isoformat())
+    if not inst.enabled(ctx):
+        print("  插件已关闭(见 config_quant 对应开关)")
+        return
+    acts = inst.evaluate(ctx)
+    print("\n".join(f"  {a}" for a in acts) if acts else "  (本轮无动作)")
 
 
 def main():

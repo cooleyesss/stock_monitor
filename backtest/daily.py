@@ -1148,3 +1148,35 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+def dashboard_payload():
+    """量化看板的回测对照数据(2026-12-02自quant/dashboard.py迁入: 依赖方向backtest在上, 由入口注入)
+    旧版低吸高抛策略各层回测 + 个股日K序列; 调用方(quant/dashboard)负责缓存与异常降级"""
+    uni = load_universe()
+    codes = sorted(POOL)
+    days = [b["dt"] for b in uni[codes[0]]["bars"]]
+    capital = BT_CAPITAL
+    layers = {}
+    for lyr in ("bh", "hold", "trend", "rot"):
+        layers[lyr] = run_bt(uni, BASE_P, lyr, capital)
+    stocks = {c: {"name": POOL[c],
+                  "days": [x["dt"] for x in uni[c]["bars"]],
+                  "open": [x["open"] for x in uni[c]["bars"]],
+                  "close": [x["close"] for x in uni[c]["bars"]],
+                  "high": [x["high"] for x in uni[c]["bars"]],
+                  "low": [x["low"] for x in uni[c]["bars"]]} for c in codes}
+    rob = sweep_rot(uni, capital, 10)
+    ps = per_stock_bt(uni, capital)
+    cand = {k: v["return"] for k, v in layers.items() if k != "bh"}
+    bk = max(cand, key=cand.get)
+    payload = {
+        "days": days, "capital": capital, "best": bk,
+        "layers": {k: {"return": v["return"], "final": v["final_asset"],
+                       "mdd": v["mdd"], "trades": v["n_trades"],
+                       "fees": v["fees"], "n_stop": v.get("n_stop", 0),
+                       "equity": v["equity"], "ops": v["ops"],
+                       "monthly": monthly_returns(v)}
+                   for k, v in layers.items()},
+        "stocks": stocks, "rob": rob, "per_stock": ps,
+    }
+    return payload

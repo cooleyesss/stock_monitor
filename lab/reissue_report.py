@@ -87,6 +87,9 @@ def main():
         notify.send(f"📊 量化独立账户日报 {rep}（重出·补发）", body)
         print("[重出] 已按落盘正文补发")
         return True
+    from backtest import daily as _bt            # 看板回测对照数据由入口注入(quant不引用backtest)
+    from quant import dashboard as _dash
+    _dash.set_backtest_provider(_bt.dashboard_payload)
     body = engine.run(dry=True, push=False)   # dry: 推进零成交/状态零改动/dashboard重生成
     if not body or not isinstance(body, str):
         print("[重出] 报告正文生成失败")

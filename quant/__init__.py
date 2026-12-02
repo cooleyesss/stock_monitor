@@ -9,4 +9,6 @@
   picker.py    智能选股(热门板块动量 -> 候选标的; 由 engine 在调仓日调用)
   dashboard.py 生成 report/dashboard_quant.html(纯实盘量化看板)
 依赖边界: config_quant(配置) + common(共享基础层) + core(公共决策核) + backtest.daily(取 BT_CAPITAL/POOL)
+策略插件: quant/strategies/(进出场规则 + 日频流程各阶段), 导入本包即把进出场规则登记到 core.adaptive
 """
+from . import strategies  # noqa: F401,E402  (登记进出场规则到core.adaptive规则插槽)

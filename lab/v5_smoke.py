@@ -57,7 +57,7 @@ print("   中位:", p_mid)
 print("   近新高:", p_hi)
 
 # ---- 4) _pool_section v5渲染(假条目, 门控关闭场景) ----
-from quant import engine  # noqa: E402
+from quant import report  # noqa: E402  (2026-12-02: 日报文案已自quant/engine.py迁至quant/report.py)
 
 state = {"accounts": {}}
 cal = ["2026-11-10", "2026-11-17", "2026-11-18", "2026-11-19"]
@@ -77,7 +77,7 @@ ent2 = dict(base, code="600036", name="招商银行", score=3.06, close=45.20,
             brank=0.31, z_brank=-0.6)
 obs = ([ent1, ent2], [ent1, ent2], False, {})
 menv = {"idx": {"close": 3350.0, "ma20": 3360.0}}  # 模拟门控关闭
-out = engine._pool_section(obs, state, cal, "2026-11-19", menv=menv)
+out = report._pool_section(obs, state, cal, "2026-11-19", menv=menv)
 assert "当日情况" in out and "支撑/压力" in out and "入池涨跌" in out
 assert "入仓时机(v5·信息层)" in out
 assert "[大盘门控关闭" in out          # 门控前缀
@@ -91,7 +91,7 @@ print("4) _pool_section v5渲染 ✓(当日情况/支撑压力/入池涨跌/行�
 # ---- 5) 回退开关验证: PICK_V5_EN=False 回纯v4展示 ----
 import config_quant as config  # noqa: E402
 config.PICK_V5_EN = False
-out_v4 = engine._pool_section(obs, state, cal, "2026-11-19", menv=menv)
+out_v4 = report._pool_section(obs, state, cal, "2026-11-19", menv=menv)
 assert "当日情况" not in out_v4 and "入仓时机" not in out_v4
 assert "[回踩确认]" in out_v4          # v4归档口径: 位置标签挂回名称
 assert "入池" in out_v4
@@ -127,7 +127,7 @@ print("6) _zscore_v5 ✓(继承v4内核, z_brank截面, extra同参, None中性)
 
 # ---- 7) 打分开关回退: PICK_V5_SCORE_EN=False 回v4五因子 ----
 config.PICK_V5_SCORE_EN = False
-out_v4s = engine._pool_section(obs, state, cal, "2026-11-19", menv=menv)
+out_v4s = report._pool_section(obs, state, cal, "2026-11-19", menv=menv)
 assert "行业z" not in out_v4s and "行业分位" not in out_v4s
 assert "当日情况" in out_v4s              # 估算层展示不受打分开关影响
 config.PICK_V5_SCORE_EN = True

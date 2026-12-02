@@ -14,6 +14,10 @@ CACHE = r"D:\trae_projects\_bt_tmp\bt_daily_cache.json"
 IDX = "999999"          # 上证指数(bo动量/冰点左侧的市场序列来源, 与生产一致)
 
 
+# lab策略经 core.adaptive.decide 决策: 先导入quant策略插件以登记进出场规则(2026-12-02 decide编排化)
+import quant.strategies  # noqa: F401,E402
+
+
 class LabStrategy:
     """实验策略基类(接口与 core.adaptive 对齐, 采纳后可低摩擦并入生产)
     子类最少只需覆盖 decide; confirm_fill/apply_fill/init_state 给高级改造预留"""

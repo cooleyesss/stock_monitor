@@ -55,6 +55,13 @@ def main():
         print("初始化完成" + ("(dry未落盘)" if args.dry else
                             f", 状态文件: {account.STATE_PATH}"))
         return 0
+    # 看板"回测对照"数据由入口注入(quant不直接引用backtest; backtest不可用时看板降级为纯实盘页)
+    try:
+        from backtest import daily as bt
+        from quant import dashboard
+        dashboard.set_backtest_provider(bt.dashboard_payload)
+    except Exception as e:
+        print("[量化] 回测对照数据源不可用, 看板降级为纯实盘页:", e)
     return 0 if engine.run(dry=args.dry, push=not args.no_push,
                            dash=not args.no_dashboard) else 1
 
