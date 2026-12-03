@@ -14,6 +14,7 @@ class Ctx:
         self.idx_cl, self.idx_last = [], ""
         self.klt, self.lmt = klt, lmt
         self.rep_date = None
+        self.theme = None                     # 主线判定结果(common/theme.refresh, THEME_EN时)
         self.sel = self.scan = self.obs = None
         self.fills, self.last_closes, self.rep_dates = [], {}, []
         self.bars_map, self.stale = {}, []

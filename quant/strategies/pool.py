@@ -5,6 +5,7 @@ import config_quant as config
 from quant import picker
 from quant import account
 from quant.strategies.base import _is_hot, _is_st
+from quant.strategies import mainline
 
 
 def _pool_entry(p, rep_date):
@@ -29,6 +30,7 @@ def _pool_entry(p, rep_date):
             "pct_chg": p.get("pct_chg"),        # v5: 当日涨跌
             "reason": p.get("reason", ""),
             "extreme": p.get("extreme", False),
+            "in_main": p.get("in_main", False),      # 主线内候选(2026-12-03 主线优先选股)
             "first_date": rep_date, "last_date": rep_date, "hits": 1}
 
 
@@ -103,9 +105,7 @@ def _pool_best(state, cal, rep_date, extra_exclude=()):
             continue                            # 冷却中, 除非特别好机会豁免
         out.append(e)
     if v3:
-        out.sort(key=lambda x: (x.get("extreme", False),
-                                -(x["score"] if x.get("score") is not None
-                                  else x["mom"])))
+        out.sort(key=mainline._key)             # 主线内候选优先(无主线标记时顺序不变)
     else:
         ex_first = (not config.PICK_EXTREME_EN) or zt_on
         out.sort(key=lambda x: ((not x.get("extreme", False)) if ex_first
@@ -143,7 +143,7 @@ def _daily_pool_scan(state, rep_date, cal, dry, sel=None):
     elif config.PICK_DAILY_EN:
         held = {c for c, a in state["accounts"].items() if a["sh"] > 0}
         try:
-            res = picker.select(held=held, cool_dates=state.get("last_sell", {}))
+            res = mainline.select(held=held, cool_dates=state.get("last_sell", {}))
             passing = res.get("passing") or []
             if res and res.get("note"):
                 print("[量化] 候选池扫描未完成:", res["note"])

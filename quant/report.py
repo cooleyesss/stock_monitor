@@ -299,6 +299,35 @@ def _sel_section_v3(sel, state):
     return body
 
 
+def _mainline_section(res):
+    """日报"市场主线"节(2026-12-03): 判定结果来自 common/theme.py(收盘后计算)"""
+    body = notify.sec("市场主线")
+    if not res:
+        return body + notify.colored("主线判定不可用(本次未能计算)", config.C_GRAY)
+    if not res.get("confirmed"):
+        tops = "、".join(f"{r['name']}(20日{r['r20'] * 100:+.0f}%)" for r in res["top"][:3])
+        return (body + notify.colored(f"主线未确认(居前方向持续性不足): {tops or '无'}", config.C_GRAY)
+                + notify.colored(_mainline_note(res), config.C_GRAY))
+    names = "、".join(r["name"] for r in res["main"])
+    body += notify.colored(notify.bold(
+        f"主线已确认[{res['theme']}]: {names}"), config.C_RED)
+    body += notify.colored(f"该方向自{res['since']}起持续居前", config.C_GRAY)
+    body += notify.table(
+        ["主线板块", "类型", "5日", "20日", "60日", "成交额占池"],
+        [[r["name"], r["kind"], f"{r['r5'] * 100:+.1f}%", f"{r['r20'] * 100:+.1f}%",
+          f"{r['r60'] * 100:+.1f}%", f"{r['share'] * 100:.1f}%"] for r in res["main"]])
+    if config.THEME_PICK_EN:
+        body += notify.colored(
+            f"选股规则: 过门槛候选中主线内标的优先(主线成分股{len(res.get('members') or [])}只), "
+            "门槛/打分/大盘门控不变", config.C_GRAY)
+    return body + notify.colored(_mainline_note(res), config.C_GRAY)
+
+
+def _mainline_note(res):
+    return (f"判定日{res['date']}; 板块序列由成交额榜个股日K自建(等权涨幅+成交额合计), "
+            "当日居前=综合分(5/20/60日涨幅+成交额占比变化)前3; 阈值为经验值, 未经回测")
+
+
 def _sel_section(sel, state):
     """日报"智能选股"节(兼容旧动量模式/短线共振模式/v3多因子模式)"""
     if not sel:
@@ -412,6 +441,8 @@ def _pool_section(obs, state, cal, rep_date, menv=None):
             nm += notify.colored(f" [{hot_tag}]", config.C_GRAY)
         if e.get("extreme"):
             nm += notify.colored(" ⚠连板极端", config.C_ORANGE)
+        if e.get("in_main"):
+            nm += notify.colored(" ★主线", config.C_RED)
         days = (cal.index(rep_date) - cal.index(e["first_date"])
                 if cal and e["first_date"] in cal and rep_date in cal else None)
         sc = (notify.colored(f"{e['score']:+.2f}", config.C_RED)
@@ -727,13 +758,14 @@ def _idle_cash_reason(state, cal, rep_date, sel=None, menv=None):
 
 
 def build_report(state, fills, last_closes, rep_date, sel=None, stale=None, plans=None,
-                obs=None, cal=None, menv=None):
+                obs=None, cal=None, menv=None, theme=None):
     """复盘日报HTML: 账户概况(含昨日环比与空仓资金理由) + 持仓明细(含明日信号)
     + 本次成交 + 日后操作计划 + 智能选股
     stale: 本次未取到日K的持仓代码(估值回退到最近一次收盘价, 需显式标注)
     plans: _build_plans生成的日后操作计划行
     obs: _daily_pool_scan返回的(快照, 择优模拟, 连板行情, 原始扫描), 候选观察池展示节
-    menv: _mkt_env返回的市场环境快照(信息层展示节)"""
+    menv: _mkt_env返回的市场环境快照(信息层展示节)
+    theme: common/theme.refresh返回的主线判定(THEME_EN时传入, 展示"市场主线"节)"""
     px = lambda a, c: (last_closes.get(c) if last_closes.get(c) is not None
                        else (a.get("px") or 0))
     quant_total = sum(a["cash"] + a["sh"] * px(a, c)
@@ -812,6 +844,8 @@ def build_report(state, fills, last_closes, rep_date, sel=None, stale=None, plan
             body += c
         if plans["rows"]:                           # 简单行(挂单/买入/候选/冷却/资金)
             body += notify.table(dashboard.PLAN_HEADERS, plans["rows"])
+    if config.THEME_EN:
+        body += _mainline_section(theme)
     body += _sel_section(sel, state)
     if obs is not None:
         body += _pool_section(obs, state, cal, rep_date, menv=menv)

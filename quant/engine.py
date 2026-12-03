@@ -18,7 +18,7 @@ import copy
 import datetime
 
 import config_quant as config
-from common import notify, quotes
+from common import notify, quotes, theme
 from quant import account, dashboard, report
 from quant.strategies import REGISTRY
 from quant.strategies.context import Ctx
@@ -99,6 +99,12 @@ def run(dry=False, push=True, now=None, dash=True):
                 inv = {x["code"] for x in sel["invested"]}
                 obs_best, _zt = _pool_best(state, cal, rep_date, extra_exclude=inv)
                 obs = ctx.obs = (obs[0], obs_best, obs[2], obs[3])
+    if config.THEME_EN:                        # 主线判定(收盘后更新并落盘, 次日选股生效)
+        try:
+            ctx.theme = theme.refresh(rep_date, now=now)
+        except Exception as e:
+            print(f"[量化] 主线判定失败(沿用上次结果): {e}")
+            ctx.theme = theme.current()
     plans = report._build_plans(state, bars_map, cal, rep_date)
     rebal_info = report._rebal_info(state, cal, rep_date)
     menv = None                                   # 市场环境(信息层): 失败不阻断主流程
@@ -108,7 +114,7 @@ def run(dry=False, push=True, now=None, dash=True):
         print("[量化] 市场环境(信息层)生成失败:", e)
     idle_reason = report._idle_cash_reason(state, cal, rep_date, sel=sel, menv=menv)
     body, total, chg = report.build_report(state, fills, last_closes, rep_date, sel, stale, plans,
-                                           obs=obs, cal=cal, menv=menv)
+                                           obs=obs, cal=cal, menv=menv, theme=ctx.theme)
     _record_equity(state, rep_date, total)          # 逐日权益(供dashboard画曲线)
     account.append_log(
         f"===== 量化日报 {rep_date} ===== 总资产{total:,.2f} "
@@ -153,6 +159,9 @@ def run(dry=False, push=True, now=None, dash=True):
             print(f"  [观察池] 展示前{len(obs[0])}只: {pool_txt}")
             if obs[1] is not None:
                 print(f"  [观察池] 调仓日择优模拟: {[e['name'] for e in obs[1]]}")
+        if config.THEME_EN and ctx.theme:
+            print(f"  [主线] {theme.summarize(ctx.theme)}"
+                  f"(判定日{ctx.theme['date']}, 成分股{len(ctx.theme.get('members') or [])}只)")
         if menv and menv.get("idx"):
             _mi = menv["idx"]
             _up = sum(1 for r in menv["rows"] if r["above"])

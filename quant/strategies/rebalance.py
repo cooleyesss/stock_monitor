@@ -6,6 +6,7 @@ from common import quotes
 from core import adaptive
 from quant import picker
 from quant import account
+from quant.strategies import mainline
 from quant.strategies.base import _is_hot, _is_st
 from quant.strategies.cash import _sweep_cash
 from quant.strategies.market_gate import _mkt_gate
@@ -61,7 +62,7 @@ def _rebalance(state, rep_date, cal, dry, idx_bars=None, scan=None):
         sel = scan
     else:
         try:
-            sel = picker.select(held=held, cool_dates=state.get("last_sell", {}))
+            sel = mainline.select(held=held, cool_dates=state.get("last_sell", {}))
         except Exception as e:
             print("[量化] 选股失败:", e)
             account.append_log(f"{rep_date} 选股失败: {e}", dry=dry)
@@ -118,6 +119,8 @@ def _rebalance(state, rep_date, cal, dry, idx_bars=None, scan=None):
                               f" | 20日{e['mom'] * 100:+.1f}%"
                               + (" | ⚠连板极端" if e.get("extreme") else ""))
                     reason += f" | 在池上榜{e.get('hits', 1)}次"
+                    if e.get("in_main"):
+                        reason += " | ★主线内优先"
                     if trig == "hot":
                         reason += f" | ⭐特别好机会(分≥{config.PICK_HOT_V3_SCORE:.1f}" \
                                   f"豁免调仓日/冷却期)"
