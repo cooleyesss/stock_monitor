@@ -757,6 +757,97 @@ def _idle_cash_reason(state, cal, rep_date, sel=None, menv=None):
     return "待调仓日从候选池择优分配"
 
 
+def _fill_when(state, rep_date, r):
+    """一笔成交的(时间, 成交方式, 说明)。盘中runner成交: day_plan登记的成交时刻与方式;
+    无登记=runner未处理、收盘按当日开盘价补记, 时间记为开盘09:30"""
+    dp = ((state.get("day_plan") or {}).get(rep_date) or {}).get(r["code"]) or {}
+    rec = dp.get("rec") or {}
+    if dp.get("status") == "filled" and rec.get("side") == r["side"] \
+            and rec.get("qty") == r["qty"]:
+        via, _, rest = (dp.get("note") or "").partition(": ")
+        return (dp.get("ts") or "")[:5] or "--:--", via or "盘中成交", rest
+    return "09:30", "开盘价补记", r["reason"]
+
+
+def _day_spark(code, rep_date, marks, w=280, h=34):
+    """当日分时迷你曲线(5分钟K收盘), 在成交时刻对应的K线上打点(红=买入 绿=卖出);
+    分时数据取不到返回''(不影响成交明细展示)"""
+    try:
+        bars = [b for b in quotes.fetch_kline_bars(code, klt=5, lmt=60)
+                if b["dt"][:10] == rep_date]
+    except Exception:
+        return ""
+    if len(bars) < 3:
+        return ""
+    cl = [b["close"] for b in bars]
+    lo, hi = min(cl), max(cl)
+    rng = (hi - lo) or 1.0
+    x = [3 + (w - 6) * i / (len(cl) - 1) for i in range(len(cl))]
+    y = [3 + (h - 8) * (1 - (v - lo) / rng) for v in cl]
+    up = cl[-1] >= cl[0]
+    color = config.C_RED if up else config.C_GREEN
+    dots = ""
+    for tm, side in marks:
+        k = next((i for i, b in enumerate(bars) if b["dt"][11:16] >= tm), None)
+        if k is not None:
+            dots += (f"<circle cx='{x[k]:.1f}' cy='{y[k]:.1f}' r='3' "
+                     f"fill='{config.C_RED if side == 'BUY' else config.C_GREEN}'/>")
+    pts = " ".join(f"{a:.1f},{b:.1f}" for a, b in zip(x, y))
+    return (f"<svg width='{w}' height='{h}' viewBox='0 0 {w} {h}' "
+            f"style='display:block;margin:6px 0 4px;'>"
+            f"<polyline points='{pts}' fill='none' stroke='{color}' stroke-width='1.6' "
+            f"stroke-linejoin='round'/>{dots}</svg>")
+
+
+def _trade_cards(state, fills, rep_date):
+    """"本次成交"节(2026-12-04 用户需求: 参考做T日报的个股时间线格式): 一股一卡,
+    卡头=个股当日成交汇总, 其下为当日分时迷你曲线(成交处打点)和按时间排列的成交时间线"""
+    days = sorted({r["date"] for r in fills})
+    order = []
+    for r in fills:
+        if r["code"] not in order:
+            order.append(r["code"])
+    out = notify.sec("本次成交" + (f" · {days[0]}" if len(days) == 1 else ""))
+    for c in order:
+        rs = []
+        for r in fills:
+            if r["code"] == c:
+                when, via, rest = _fill_when(state, r["date"], r)
+                rs.append((when, via, rest, r))
+        rs.sort(key=lambda t: (t[3]["date"], t[0]))
+        nb = [t[3] for t in rs if t[3]["side"] == "BUY"]
+        ns = [t[3] for t in rs if t[3]["side"] != "BUY"]
+        parts = []
+        if nb:
+            parts.append(f"买入{len(nb)}笔 金额{sum(r['amount'] for r in nb):,.2f}")
+        if ns:
+            parts.append(f"卖出{len(ns)}笔 金额{sum(r['amount'] for r in ns):,.2f}")
+        parts.append(f"费用{sum(t[3]['fee'] for t in rs):.2f}")
+        head = (f"<div style='font-size:13px;'><b>{rs[0][3]['name']}({c})</b>"
+                f"<span style='color:#5b6270;'>　{' · '.join(parts)}</span></div>")
+        marks = [(t[0], t[3]["side"]) for t in rs if t[3]["date"] == rep_date]
+        rows = ""
+        for when, via, rest, r in rs:
+            buy = r["side"] == "BUY"
+            badge = (f"<span style='display:inline-block;border-radius:99px;padding:1px 9px;"
+                     f"font-size:12px;color:#ffffff;background:"
+                     f"{config.C_RED if buy else config.C_GREEN};'>{'买入' if buy else '卖出'}</span>")
+            day = f"{r['date'][5:]} " if len(days) > 1 else ""
+            rows += (f"<div style='display:flex;align-items:center;gap:10px;padding:3px 0;"
+                     f"font-size:12px;font-variant-numeric:tabular-nums;'>"
+                     f"<span style='color:#5b6270;min-width:52px;'>"
+                     f"{notify.colored(notify.bold(when), '#1f2430')}"
+                     f"{notify.colored(' ' + day, '#8a909a')}</span>{badge}"
+                     f"<span style='font-weight:600;color:#1f2430;'>{via}</span>"
+                     f"<span style='color:#2a2f3a;'>{r['qty']}股@{r['price']:.3f} · "
+                     f"金额{r['amount']:,.2f} · 费用{r['fee']:.2f}</span>"
+                     f"<span style='color:#8a909a;flex:1;'>{rest}</span></div>")
+        out += (f"<div style='background:#ffffff;border:1px solid #eef0f3;border-radius:8px;"
+                f"padding:8px 12px;margin:6px 0;'>"
+                f"{head}{_day_spark(c, rep_date, marks) if marks else ''}{rows}</div>")
+    return out
+
+
 def build_report(state, fills, last_closes, rep_date, sel=None, stale=None, plans=None,
                 obs=None, cal=None, menv=None, theme=None):
     """复盘日报HTML: 账户概况(含昨日环比与空仓资金理由) + 持仓明细(含明日信号)
@@ -831,13 +922,7 @@ def build_report(state, fills, last_closes, rep_date, sel=None, stale=None, plan
             f"⚠ 本次未取到日K: {len(stale)}只({', '.join(state['accounts'][c]['name'] for c in stale)}), "
             f"未做决策且总资产按最近一次收盘价估值", config.C_GRAY)
     if fills:
-        body += notify.sec("本次成交") + notify.table(
-            ["日期", "股票", "方向", "数量", "价格", "金额", "费用", "原因"],
-            [[r["date"], f"{r['name']}({r['code']})",
-              notify.colored("买入" if r["side"] == "BUY" else "卖出",
-                             config.C_RED if r["side"] == "BUY" else config.C_GREEN),
-              str(r["qty"]), f"{r['price']:.3f}", f"{r['amount']:,.2f}",
-              f"{r['fee']:.2f}", r["reason"]] for r in fills])
+        body += _trade_cards(state, fills, rep_date)
     if plans and (plans.get("cards") or plans.get("rows")):
         body += notify.sec("日后操作计划")
         for c in plans["cards"]:                    # 持仓出场计划卡(一股一卡)
