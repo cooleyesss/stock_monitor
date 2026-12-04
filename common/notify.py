@@ -114,8 +114,7 @@ def send(title, content):
         return False
     if len(content) <= _PPC_MAX:
         return _send_one(title, content)
-    # V2分段后各段会再注入样式块: 切分上限须预留样式块长度, 否则贴上限的段+样式块会超2万字被拒收
-    parts = _split_content(content, _PPC_MAX - (len(_V2_CSS) if STYLE_V2 else 0))
+    parts = _split_content(content)
     print(f"[推送] 正文{len(content)}字超限, 分{len(parts)}段推送(间隔{_SEG_GAP}秒)")
     ok = True
     for i, seg in enumerate(parts, 1):
