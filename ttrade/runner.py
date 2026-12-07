@@ -255,6 +255,7 @@ def main():
     last_lunch_date = None
     last_brief_date = None
     last_ml_date = None
+    last_succ_date = None
     while True:
         now = datetime.datetime.now()
         try:
@@ -305,6 +306,19 @@ def main():
                 except Exception as e:
                     print("[午盘重预测] 失败(不影响主流程):", e)
                 last_lunch_date = now.date()
+            # 主线承接判定(公共策略, 每日14:45后一次; 判定龙头是否切换, 结果供两个子系统共用)
+            if (now.weekday() < 5 and last_succ_date != now.date()
+                    and datetime.time(14, 45) <= now.time() < datetime.time(15, 0)
+                    and getattr(config, "SUCC_EN", True)):
+                try:
+                    import threading
+                    from common import succession
+                    # 判定要拉行情/查概念, 耗时可到分钟级: 放后台线程, 不阻塞做T监控主循环
+                    threading.Thread(target=succession.daily, args=(now,),
+                                     kwargs={"dry": DRY_RUN}, daemon=True).start()
+                except Exception as e:
+                    print("[主线承接] 判定失败(不影响主流程):", e)
+                last_succ_date = now.date()
             # 收盘报告: 工作日15:15后触发一次(正常由stop.ps1日跑承担, 此处为监控兜底)
             if now.weekday() < 5 and now.time() >= datetime.time(15, 15) \
                     and state.get("eod_sent") != textparse.today_str(now):

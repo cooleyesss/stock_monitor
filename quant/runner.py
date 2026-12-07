@@ -397,6 +397,17 @@ def _drive(state, items, today, now, dry):
         _revalue(state, items, today, now, dry)
         meta["revalued"] = True
         account.save_state(state, dry=dry)
+    # 主线承接判定(公共策略, 每日14:45后一次; 与ttrade共用同一状态文件, 结果幂等)
+    if config.SUCC_EN and t >= config.SUCC_TIME and t < "15:00" and not meta.get("succ"):
+        try:
+            import threading
+            from common import succession
+            # 判定要拉行情/查概念, 耗时可到分钟级: 放后台线程, 不阻塞尾盘窗口
+            threading.Thread(target=succession.daily, args=(now,), kwargs={"dry": dry},
+                             daemon=True).start()
+        except Exception as e:
+            print("[主线承接] 判定失败(不影响主流程):", e)
+        meta["succ"] = True
     if _in_win(t, config.QUANT_WIN2):
         _tick(state, items, today, now, dry, "尾盘窗口")
     if t >= config.QUANT_FORCE_TIME and t < "15:00" and not meta.get("forced"):

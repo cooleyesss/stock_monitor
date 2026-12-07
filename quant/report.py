@@ -6,6 +6,7 @@ import config_quant as config
 from common import notify
 from common import quotes
 from common import market
+from common import succession
 from core import adaptive
 from quant import dashboard
 from quant import estim
@@ -321,6 +322,35 @@ def _mainline_section(res):
             f"选股规则: 过门槛候选中主线内标的优先(主线成分股{len(res.get('members') or [])}只), "
             "门槛/打分/大盘门控不变", config.C_GRAY)
     return body + notify.colored(_mainline_note(res), config.C_GRAY)
+
+
+def _succ_section(st):
+    """日报"主线承接"节(2026-12-07): 结果来自 common/succession.py(14:45判定, 与ttrade共用)"""
+    body = notify.sec("主线承接")
+    if not st:
+        return body + notify.colored("承接判定不可用(今日14:45未计算)", config.C_GRAY)
+    body += notify.colored(
+        f"{st['date']} 14:45判定: 龙头切换征兆{'是' if st.get('switch') else '否'}; 断板老龙头: "
+        + ("、".join(st.get("leaders", [])[:6]) or "无"), config.C_RED if st.get("switch") else config.C_GRAY)
+    cands = st.get("cands", [])
+    if cands:
+        body += notify.table(
+            ["承接候选", "档位", "连板", "所属概念", "概念涨停数", "板块当日"],
+            [[r.get("name") or r["code"], "强承接" if r.get("grade") == 1 else "观察",
+              f"{r['lb']}板", r["sec"], r["sec_zt"],
+              ("%.2f%%" % (r["sec_ret"] * 100)) if r.get("sec_ret") is not None else "n/a"]
+             for r in cands[:12]])
+    else:
+        body += notify.colored("承接候选: 无", config.C_GRAY)
+    p = [e for e in (st.get("pool") or {}).values() if e["enter_date"] != st["date"]]
+    if p:
+        p.sort(key=lambda e: (e.get("grade", 2), e["enter_date"]))
+        body += notify.colored("承接池跟踪(入池日收盘起逐日涨跌, 共%d只, 前12只按档位):" % len(p), config.C_GRAY)
+        body += notify.table(
+            ["标的", "档位", "入池日", "逐日"],
+            [[e["name"], "强" if e.get("grade") == 1 else "观察", e["enter_date"][5:],
+              " ".join("%+.1f" % (x * 100) if x is not None else "n/a" for x in e["days"])] for e in p[:12]])
+    return body
 
 
 def _mainline_note(res):
@@ -931,6 +961,8 @@ def build_report(state, fills, last_closes, rep_date, sel=None, stale=None, plan
             body += notify.table(dashboard.PLAN_HEADERS, plans["rows"])
     if config.THEME_EN:
         body += _mainline_section(theme)
+    if config.SUCC_EN:
+        body += _succ_section(succession.current())
     body += _sel_section(sel, state)
     if obs is not None:
         body += _pool_section(obs, state, cal, rep_date, menv=menv)

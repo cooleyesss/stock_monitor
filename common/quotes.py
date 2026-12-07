@@ -1137,6 +1137,43 @@ def fetch_zt_pool(day):
     return res
 
 
+_ZT_ROWS_FILE = os.path.join(config.CACHE_DIR, "zt_rows_cache.json")
+
+
+def fetch_zt_pool_rows(day):
+    """指定交易日涨停池原始行(供主线承接判定): [{c代码,n名称,lbc连板数,fbt首封,amount,fund封单,zbc炸板次数,hybk行业}]
+    day="YYYY-MM-DD"; 历史日按日磁盘缓存(东财仅保留约15个交易日), 当日每次重拉; 失败返回[]"""
+    d = str(day).replace("-", "")[:8]
+    today = datetime.datetime.now().strftime("%Y%m%d")
+    try:
+        cache = json.load(open(_ZT_ROWS_FILE, encoding="utf-8"))
+    except Exception:
+        cache = {}
+    if d != today and d in cache:
+        return cache[d]
+    try:
+        r = requests.get("http://push2ex.eastmoney.com/getTopicZTPool",
+                         params={"ut": "7eea3edcaed734bea9cbfc24409ed989",
+                                 "dpt": "wz.ztzt", "Pageindex": 0, "pagesize": 1000,
+                                 "sort": "fbt:asc", "date": d},
+                         timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+        pool = ((r.json().get("data") or {}).get("pool")) or []
+    except Exception:
+        return cache.get(d, [])
+    rows = [{"c": str(x.get("c")), "n": x.get("n"), "lbc": x.get("lbc") or 1,
+             "fbt": x.get("fbt"), "amount": x.get("amount"), "fund": x.get("fund"),
+             "zbc": x.get("zbc") or 0, "hybk": x.get("hybk")}
+            for x in pool if x.get("c")]
+    if rows and d != today:
+        cache[d] = rows
+        try:
+            os.makedirs(config.CACHE_DIR, exist_ok=True)
+            json.dump(cache, open(_ZT_ROWS_FILE, "w", encoding="utf-8"), ensure_ascii=False)
+        except Exception:
+            pass
+    return rows
+
+
 # ---------------- Baostock 分钟级K线(半年级历史, 东财/腾讯仅2-5日) ----------------
 _BS_CACHE_FILE = os.path.join(config.CACHE_DIR, "minute_cache.json")
 _BS_CACHE = None
