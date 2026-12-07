@@ -69,13 +69,23 @@ def daily_zone(code, end_date, pct, days, float_mult):
     return z
 
 
-def plan_prices(base):
-    """按tplan_gen四因子公式算当日低吸/高抛/止损/价差(与实盘t_plan同源)"""
+def plan_prices(base, anchor=None):
+    """按tplan_gen因子A公式算当日低吸/高抛/止损/价差(与实盘t_plan同源)
+    2026-12-07 现价锚定: 锚=当日竞价价(回测用当日开盘价), 缺省用昨收;
+    BOLL只做方向过滤(弱势高抛贴价/低吸加深, 跌破下轨低吸置空);
+    低吸置空时 lo2 置0(=永不触发)供旧回测路径的数值比较使用"""
     atr = base["atr"]
-    return {"lo2": base["boll_lo"] + config.TP_LO_A2 * atr,   # 低吸触发上限
-            "hi1": base["boll_mid"] + config.TP_HI_A1 * atr,  # 高抛触发下限
-            "stop": base["boll_lo"] + config.TP_LO_A1 * atr
-                    - config.TP_STOP_A * atr,
+    anchor = anchor or base["prev_close"]
+    bn, bf = config.TP_BUY_NEAR, config.TP_BUY_FAR
+    sn, sf = config.TP_SELL_NEAR, config.TP_SELL_FAR
+    if anchor < base["boll_mid"]:
+        bn, bf = bn + config.TP_WEAK_BUY_ADD, bf + config.TP_WEAK_BUY_ADD
+        sn, sf = sn * config.TP_WEAK_SELL_CUT, sf * config.TP_WEAK_SELL_CUT
+    lo2 = anchor - bf * atr
+    blocked = anchor < base["boll_lo"] - config.TP_BREAK_ATR * atr
+    return {"lo2": 0.0 if blocked else anchor - bn * atr,   # 低吸触发上限
+            "hi1": anchor + sn * atr,                     # 高抛触发下限
+            "stop": lo2 - config.TP_STOP_A * atr,
             "sprd": max(0.15, config.TP_SPRD_A * atr)}
 
 
@@ -584,7 +594,7 @@ def run_backtest(codes, shares_map, cash0=57010.07, m5_lmt=2400,
             base = daily_base(c, d)
             if not base:
                 continue
-            plan = plan_prices(base)
+            plan = plan_prices(base, bars[0]["open"] if bars else None)
             sh = shares_map[c]
             nm = names.get(c, c)
             # ---- OLD ----

@@ -4,14 +4,15 @@ t_plan 每日自动生成 (9:25 程序启动时触发)
 ==========================================
 每日开盘前根据四因子重算做T计划价位, 覆盖写内部 t_plan.csv
 (config_common.T_PLAN_CSV = data/ttrade/t_plan.csv):
-  因子A 个股行情(技术面基准): 昨日日K BOLL/ATR ->
-      低吸区 = [BOLL下轨+A1×ATR, 下轨+A2×ATR], 高抛区 = [中轨+H1×ATR, 中轨+H2×ATR],
-      止损线 = 低吸下限 - S×ATR, 单次T价差 = max(0.15, 0.8×ATR)
-      (与原手工规则一致: BOLL下轨附近缩量吸, MA20/BOLL中轨上方抛)
-  因子B 大盘竞价: 上证指数竞价涨跌幅 ->
-      ≥+1.0% 高抛区上移防追高 / ≤-1.0% 低吸区下移等更深 / |pct|≥2.5% 低吸区置空观望
-  因子C 个股竞价(9:26多档细分): |gap|<0.5%不动 / 0.5~1.5%低吸微调 / 1.5~3%低吸+高抛调
-           / >=3%或>=2ATR低吸置空; 竞价量比佐证(放量高开高抛再上移/放量低开低吸置空)
+  因子A 个股行情(技术面基准): 现价锚定(2026-12-07 重构) ->
+      锚 = 当日竞价价(9:26取数), 取不到用昨收 ->
+      低吸区 = [锚-FAR×ATR, 锚-NEAR×ATR], 高抛区 = [锚+NEAR2×ATR, 锚+FAR2×ATR],
+      止损线 = 低吸下限 - S×ATR, 单次T价差 = max(0.15, 0.5×ATR)
+      BOLL降级为方向过滤: 锚<中轨(弱势) 高抛贴价+低吸加深; 锚<下轨-0.5ATR 低吸置空
+      (旧法锚在BOLL下轨/中轨, 趋势期跟不上价格, 带宽1.9×ATR远超日内振幅, 已作废)
+  因子B 大盘竞价: |竞价涨跌|≥2.5% -> 低吸置空观望(锚定后只保留该风险闸, 不再偏移价位)
+  因子C 个股竞价: |gap|≥max(3%, 2ATR) -> 低吸置空; 平开但放量(量比≥3) -> 高抛上移
+      (锚已取竞价价, 原多档偏移会与锚重复计入, 2026-12-07 收敛)
   因子D 个股新闻: 近3日新闻标题关键词判定 ->
       利空(减持/立案/预亏...) 当日停低吸 / 利好(预增/中标/回购...) 低吸高抛区上移
 票池来自现有计划(首跑从旧外部文件 T_PLAN_LEGACY_CSV 种子导入), 只重算价位不换票;
@@ -81,48 +82,44 @@ def _load_rows():
     return rows
 
 
-def _base_from_ind(row, ind, i):
-    """因子A: BOLL/ATR 技术面基准重算价位(ovewrite row); 返回说明list"""
+def _base_from_anchor(row, ind, i, anchor, atr, is_auction):
+    """因子A: 现价锚定重算价位(overwrite row); 返回说明list
+    锚=竞价价(9:26), 取不到用昨收; BOLL只做方向过滤:
+      锚<BOLL中轨 -> 弱势: 高抛贴价(×WEAK_SELL_CUT 反弹即卖), 低吸加深(+WEAK_BUY_ADD ATR)
+      锚<BOLL下轨-0.5ATR -> 破位: 低吸置空(不接飞刀), 止损线照算"""
     lo, mid, atr = ind.get("lo", [None])[i], ind.get("mid", [None])[i], ind["atr"][i]
-    if not (lo and mid and atr and atr > 0):
+    if not (lo and mid and atr and atr > 0 and anchor and anchor > 0):
         return []
-    row["buy_low"] = round(lo + config.TP_LO_A1 * atr, 2)
-    row["buy_high"] = round(lo + config.TP_LO_A2 * atr, 2)
-    row["sell_low"] = round(mid + config.TP_HI_A1 * atr, 2)
-    row["sell_high"] = round(mid + config.TP_HI_A2 * atr, 2)
+    bn, bf = config.TP_BUY_NEAR, config.TP_BUY_FAR
+    sn, sf = config.TP_SELL_NEAR, config.TP_SELL_FAR
+    weak = anchor < mid
+    if weak:
+        bn, bf = bn + config.TP_WEAK_BUY_ADD, bf + config.TP_WEAK_BUY_ADD
+        sn, sf = sn * config.TP_WEAK_SELL_CUT, sf * config.TP_WEAK_SELL_CUT
+    row["buy_high"] = round(anchor - bn * atr, 2)
+    row["buy_low"] = round(anchor - bf * atr, 2)
+    row["sell_low"] = round(anchor + sn * atr, 2)
+    row["sell_high"] = round(anchor + sf * atr, 2)
     row["stop_loss"] = round(row["buy_low"] - config.TP_STOP_A * atr, 2)
     row["min_spread"] = round(max(0.15, config.TP_SPRD_A * atr), 2)
-    return [f"技术面基准: 低吸{row['buy_low']}~{row['buy_high']}"
-            f"(BOLL下轨{lo:.2f}+ATR), 高抛{row['sell_low']}~{row['sell_high']}"
-            f"(中轨{mid:.2f}上方), 止损{row['stop_loss']}, ATR={atr:.2f}"]
-
-
-def _mkt_shift(row, mkt_pct, atr):
-    """因子B: 大盘竞价修正(mkt_pct=%); 返回说明list"""
-    notes = []
-    if mkt_pct is None:
-        return notes
-    s = config.TP_MKT_SHIFT * atr
-    if abs(mkt_pct) >= config.TP_MKT_EXTREME:
+    notes = [f"现价锚定({'竞价' if is_auction else '昨收'} {anchor:.2f}): "
+             f"低吸{row['buy_low']}~{row['buy_high']}(-{bf:.2f}~-{bn:.2f}ATR), "
+             f"高抛{row['sell_low']}~{row['sell_high']}(+{sn:.2f}~+{sf:.2f}ATR), "
+             f"止损{row['stop_loss']}, ATR={atr:.2f}"
+             + ("; 锚在BOLL中轨下方, 高抛贴价反弹即卖" if weak else "")]
+    if anchor < lo - config.TP_BREAK_ATR * atr:
         row["buy_low"], row["buy_high"] = None, None
-        notes.append(f"大盘竞价{mkt_pct:+.1f}%≥{config.TP_MKT_EXTREME}%, 今日低吸置空观望")
-    elif mkt_pct >= config.TP_MKT_HI:
-        if row.get("sell_low"):
-            row["sell_low"] = round(row["sell_low"] + s, 2)
-            row["sell_high"] = round(row["sell_high"] + s, 2)
-        if row.get("buy_low"):
-            row["buy_low"] = round(row["buy_low"] + s / 2, 2)
-            row["buy_high"] = round(row["buy_high"] + s / 2, 2)
-        notes.append(f"大盘高开{mkt_pct:+.1f}% 高抛区上移{s:.2f}防追高")
-    elif mkt_pct <= config.TP_MKT_LO:
-        if row.get("buy_low"):
-            row["buy_low"] = round(row["buy_low"] - s, 2)
-            row["buy_high"] = round(row["buy_high"] - s, 2)
-        if row.get("sell_low"):
-            row["sell_low"] = round(row["sell_low"] - s / 2, 2)
-            row["sell_high"] = round(row["sell_high"] - s / 2, 2)
-        notes.append(f"大盘低开{mkt_pct:+.1f}% 低吸区下移{s:.2f}等更深")
+        notes.append(f"锚{anchor:.2f}低于BOLL下轨{lo:.2f}超{config.TP_BREAK_ATR:g}ATR, "
+                     f"低吸置空防接飞刀")
     return notes
+
+
+def _mkt_guard(row, mkt_pct):
+    """因子B: 大盘竞价极端风险闸(锚定后不再按1%档偏移价位, 与竞价锚重复); 返回说明list"""
+    if mkt_pct is None or abs(mkt_pct) < config.TP_MKT_EXTREME:
+        return []
+    row["buy_low"], row["buy_high"] = None, None
+    return [f"大盘竞价{mkt_pct:+.1f}%≥{config.TP_MKT_EXTREME:g}%, 低吸置空观望"]
 
 
 def _news_shift(row, code, atr):
@@ -161,55 +158,25 @@ def _news_shift(row, code, atr):
     return []
 
 
-def _gap_fine_shift(row, code, atr, last_close, now):
-    """因子C(9:26竞价多档细分): 竞价开盘较昨收的多档位修正 + 竞价量比佐证
-    档位: |gap|<0.5%不动 / 0.5~1.5%小档微调 / 1.5~3%大档调整 / >=3%或>=2ATR低吸置空
-    量比佐证: 放量(vr>=3)高开->高抛区再上移; 放量低开->低吸置空(出逃)"""
-    try:
-        q = quotes.fetch_quotes([code]).get(code)
-    except Exception:
-        return []
+def _gap_guard(row, q, atr, last_close):
+    """因子C(9:26竞价): 锚已取竞价价, 这里只保留风险闸与量比佐证, 不再按档位偏移价位
+    (原0.5~3%多档偏移是为静态均线锚做补偿, 与竞价锚重复计入, 2026-12-07 收敛)"""
     if not q or not q.get("price") or last_close <= 0 or atr <= 0:
         return []
     gap_pct = (q["price"] - last_close) / last_close * 100
-    vr = q.get("vr")
-    s1, s2, s3 = config.TP_S1 * atr, config.TP_S2 * atr, config.TP_S3 * atr
-    gap_atr = atr / last_close * 100            # 2ATR对应的百分比阈值
-
-    def _mv(buy=None, sell=None):
-        if buy and row.get("buy_low"):
-            row["buy_low"] = round(row["buy_low"] + buy, 2)
-            row["buy_high"] = round(row["buy_high"] + buy, 2)
-        if sell and row.get("sell_low"):
-            row["sell_low"] = round(row["sell_low"] + sell, 2)
-            row["sell_high"] = round(row["sell_high"] + sell, 2)
-
-    def _clear():
+    gap_atr = atr / last_close * 100        # 2ATR对应的百分比阈值
+    if abs(gap_pct) >= max(config.TP_G3, 2 * gap_atr):
         row["buy_low"], row["buy_high"] = None, None
-
-    if gap_pct >= max(config.TP_G3, 2 * gap_atr):
-        _clear()
-        return [f"竞价高开{gap_pct:+.1f}%(≥2ATR) 低吸置空防追高"]
-    if gap_pct <= -max(config.TP_G3, 2 * gap_atr):
-        _clear()
-        return [f"竞价低开{gap_pct:+.1f}%(≥2ATR) 低吸置空防接飞刀"]
-    if gap_pct >= config.TP_G2:
-        _mv(buy=s2, sell=s3)
-        return [f"竞价高开{gap_pct:+.1f}% 低吸上移{s2:.2f}+高抛上移{s3:.2f}"]
-    if gap_pct >= config.TP_G1:
-        _mv(buy=s1)
-        return [f"竞价高开{gap_pct:+.1f}% 低吸上移{s1:.2f}"]
-    if gap_pct <= -config.TP_G2:
-        _mv(buy=-s2, sell=-s2)
-        return [f"竞价低开{gap_pct:+.1f}% 低吸/高抛下移{s2:.2f}降预期"]
-    if gap_pct <= -config.TP_G1:
-        _mv(buy=-s1)
-        return [f"竞价低开{gap_pct:+.1f}% 低吸下移{s1:.2f}"]
-    notes = []
-    if vr is not None and vr >= config.TP_VR_TH:
-        _mv(sell=s1)
-        notes.append(f"平开{gap_pct:+.1f}%但竞价放量(vr={vr:.1f}) 高抛上移{s1:.2f}")
-    return notes or [f"竞价平开{gap_pct:+.1f}% 不调整"]
+        return [f"竞价{'高开' if gap_pct > 0 else '低开'}{gap_pct:+.1f}%(≥2ATR) 低吸置空"
+                + ("防追高" if gap_pct > 0 else "防接飞刀")]
+    vr = q.get("vr")
+    if abs(gap_pct) < config.TP_G1 and vr is not None and vr >= config.TP_VR_TH \
+            and row.get("sell_low"):
+        s = config.TP_S1 * atr
+        row["sell_low"] = round(row["sell_low"] + s, 2)
+        row["sell_high"] = round(row["sell_high"] + s, 2)
+        return [f"平开{gap_pct:+.1f}%但竞价放量(vr={vr:.1f}) 高抛上移{s:.2f}"]
+    return []
 
 
 def _ml_news_note(code, now):
@@ -270,7 +237,7 @@ def generate_daily_plan(now=None, dry=False):
         # 原说明剔除前次自动生成段(防每日累积膨胀), 只保留用户手工注释
         old_parts = [p for p in (row.get("说明") or "").split(" | ")
                      if p.strip() and not p.strip().startswith(
-                         ("9:25自动生成(", "9:26自动生成("))]
+                         ("9:25自动生成(", "9:26自动生成(", "午盘调整("))]
         old_note = " | ".join(old_parts)
         notes = []
         try:
@@ -281,11 +248,16 @@ def generate_daily_plan(now=None, dry=False):
             i = len(bars) - 1
             atr = ind["atr"][i] or 0
             last_close = bars[i]["close"]
-            notes += _base_from_ind(row, ind, i)                       # 因子A
-            notes += _mkt_shift(row, mkt_pct, atr)                     # 因子B
-            notes += _gap_fine_shift(row, code, atr, last_close, now)  # 因子C(9:26多档细分)
-            notes += _news_shift(row, code, atr)                       # 因子D
-            notes += _ml_news_note(code, now)                          # 因子E(v3参考)
+            try:
+                q = quotes.fetch_quotes([code]).get(code) or {}
+            except Exception:
+                q = {}
+            anchor = q.get("price") or last_close      # 竞价价(9:26)优先, 取不到用昨收
+            notes += _base_from_anchor(row, ind, i, anchor, atr, bool(q.get("price")))
+            notes += _mkt_guard(row, mkt_pct)                            # 因子B
+            notes += _gap_guard(row, q, atr, last_close)                 # 因子C
+            notes += _news_shift(row, code, atr)                         # 因子D
+            notes += _ml_news_note(code, now)                            # 因子E(v3参考)
         except Exception as e:
             print(f"[t_plan] {name}({code}) 生成异常, 保留原价位:", e)
             notes = [f"生成异常保留原价位: {e}"]
