@@ -446,6 +446,21 @@ def _scorecard(e):
                         rows)
 
 
+def _tag_str(e):
+    """入选策略标签(最多3个): 有分数的按分数降序, 无分数的(主线承接)排最后; 超出追加+N"""
+    tags = list(e.get("tags") or [])
+    if not tags:
+        return "-"
+    sc = sorted([t for t in tags if t.get("s") is not None], key=lambda t: -t["s"])
+    ns = [t for t in tags if t.get("s") is None]
+    ordered = sc + ns
+    out = [f"{t['n']}({t['s']:+.2f})" if t.get("s") is not None else t["n"]
+           for t in ordered[:3]]
+    if len(ordered) > 3:
+        out.append("+%d" % (len(ordered) - 3))
+    return "/".join(out)
+
+
 def _pool_section(obs, state, cal, rep_date, menv=None):
     """日报"候选观察池"节(用户规则②③: 每日扫描累积入池, 每日给出池内择优,
     调仓日按池内择优实际建仓; 排序方向看连板行情)
@@ -486,7 +501,7 @@ def _pool_section(obs, state, cal, rep_date, menv=None):
               if v3 and e.get("score") is not None
               else notify.colored(f"{e['mom'] * 100:+.1f}%", config.C_RED))
         r = [nm, e.get("board_disp")
-             or f"{e['board_kind_cn']}·{e['board_name']}", sc]
+             or f"{e['board_kind_cn']}·{e['board_name']}", sc, _tag_str(e)]
         if v3:
             r += [_zcell(e.get("z_" + k)) for k in
                   (("m120", "mom20", "vol20", "bias", "vr", "brank") if v5s
@@ -524,15 +539,15 @@ def _pool_section(obs, state, cal, rep_date, menv=None):
             r += [f"{days}日" if days is not None else "-"]
         r += [str(e["hits"])]
         rows.append(r)
-    heads = (["候选(按多因子分)", "所属板块", "综合分", "动量z", "反转z", "低波z",
+    heads = (["候选(按多因子分)", "所属板块", "综合分", "入选策略", "动量z", "反转z", "低波z",
               "回踩z", "量比z", "行业z", "现价", "当日情况", "支撑/压力", "入池涨跌",
               "上榜"] if v3 and v5 and v5s else
-             ["候选(按多因子分)", "所属板块", "综合分", "动量z", "反转z", "低波z",
+             ["候选(按多因子分)", "所属板块", "综合分", "入选策略", "动量z", "反转z", "低波z",
               "回踩z", "量比z", "现价", "当日情况", "支撑/压力", "入池涨跌", "上榜"]
              if v3 and v5 else
-             ["候选(按多因子分)", "所属板块", "综合分", "动量z", "反转z", "低波z",
+             ["候选(按多因子分)", "所属板块", "综合分", "入选策略", "动量z", "反转z", "低波z",
               "回踩z", "量比z", "现价", "入池", "上榜"] if v3 else
-             ["候选(按动量)", "所属板块", "动量", "现价", "入池", "上榜"])
+             ["候选(按动量)", "所属板块", "动量", "入选策略", "现价", "入池", "上榜"])
     body += notify.table(heads, rows)
     if len(snap) > 12:
         body += notify.colored(f"(仅展示池内Top12, 另有{len(snap) - 12}只候选)",

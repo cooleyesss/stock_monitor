@@ -8,6 +8,35 @@ from quant.strategies.base import _is_hot, _is_st
 from quant.strategies import mainline
 
 
+_SUCC_POOL = [None]          # 本次扫描内的主线承接池缓存(只读状态文件, 不触发取数)
+
+
+def _succ_pool():
+    if _SUCC_POOL[0] is None:
+        try:
+            from common import succession
+            _SUCC_POOL[0] = succession.pool()
+        except Exception:
+            _SUCC_POOL[0] = {}
+    return _SUCC_POOL[0]
+
+
+def _tags(p):
+    """入选策略标签 [{n: 标签名, s: 分数(可选)}]: 六因子/主线/连板极端 用多因子综合分,
+    主线承接·龙头/中军 来自 common/succession 承接池(无独立分数, 展示时排最后)"""
+    tags = []
+    if p.get("score") is not None:
+        tags.append({"n": "六因子", "s": p["score"]})
+        if p.get("in_main"):
+            tags.append({"n": "主线", "s": p["score"]})
+        if p.get("extreme"):
+            tags.append({"n": "连板极端", "s": p["score"]})
+    s = _succ_pool().get(p["code"])
+    if s:
+        tags.append({"n": "主线承接·" + (s.get("role") or "")})
+    return tags
+
+
 def _pool_entry(p, rep_date):
     """候选池条目(剥离bars大对象, 只留展示/排序字段; v4含多因子分/因子值/截面z分)"""
     return {"code": p["code"], "name": p["name"],
@@ -31,6 +60,7 @@ def _pool_entry(p, rep_date):
             "reason": p.get("reason", ""),
             "extreme": p.get("extreme", False),
             "in_main": p.get("in_main", False),      # 主线内候选(2026-12-03 主线优先选股)
+            "tags": _tags(p),
             "first_date": rep_date, "last_date": rep_date, "hits": 1}
 
 
@@ -69,6 +99,7 @@ def _pool_upsert(state, passing, rep_date):
                       "sup1": p.get("sup1", e.get("sup1")),
                       "sup2": p.get("sup2", e.get("sup2")),
                       "reason": p.get("reason", e.get("reason", "")),
+                      "tags": _tags(p),
                       "last_date": rep_date})
             e["hits"] += 1
         else:
