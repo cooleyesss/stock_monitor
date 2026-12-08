@@ -1137,6 +1137,43 @@ def fetch_zt_pool(day):
     return res
 
 
+_POOL_URL = {"zt": "getTopicZTPool", "zb": "getTopicZBPool", "dt": "getTopicDTPool"}
+_POOL_ROWS_FILE = os.path.join(config.CACHE_DIR, "pool_rows_cache.json")
+
+
+def fetch_pool_rows(kind, day):
+    """东财题材池原始行: kind=zt(涨停池)/zb(炸板池)/dt(跌停池); day="YYYY-MM-DD"
+    字段以接口原样为主(c代码,n名称,lbc连板数,fbt首封,amount成交额,fund封单,zbc炸板次数,hybk行业)
+    历史日按日磁盘缓存(东财仅保留约15个交易日), 当日每次重拉; 失败返回[](调用方需容错)"""
+    d = str(day).replace("-", "")[:8]
+    today = datetime.datetime.now().strftime("%Y%m%d")
+    key = kind + ":" + d
+    try:
+        cache = json.load(open(_POOL_ROWS_FILE, encoding="utf-8"))
+    except Exception:
+        cache = {}
+    if d != today and key in cache:
+        return cache[key]
+    try:
+        r = requests.get("http://push2ex.eastmoney.com/" + _POOL_URL[kind],
+                         params={"ut": "7eea3edcaed734bea9cbfc24409ed989",
+                                 "dpt": "wz.ztzt", "Pageindex": 0, "pagesize": 1000,
+                                 "sort": "fbt:asc", "date": d},
+                         timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+        pool = ((r.json().get("data") or {}).get("pool")) or []
+    except Exception:
+        return cache.get(key, [])
+    rows = [dict(x, c=str(x.get("c"))) for x in pool if x.get("c")]
+    if rows and d != today:
+        cache[key] = rows
+        try:
+            os.makedirs(config.CACHE_DIR, exist_ok=True)
+            json.dump(cache, open(_POOL_ROWS_FILE, "w", encoding="utf-8"), ensure_ascii=False)
+        except Exception:
+            pass
+    return rows
+
+
 _ZT_ROWS_FILE = os.path.join(config.CACHE_DIR, "zt_rows_cache.json")
 
 

@@ -1,18 +1,18 @@
 # -*- coding: utf-8 -*-
-"""主线承接判定(公共策略, 2026-12-07)
+"""主线承接判定(公共策略, 2026-12-08 简化版)
 =========================================================================
-回答"龙头是否正在切换、谁在承接主线", 供 ttrade 与 quant 共用(同一口径, 每日14:45调用一次)。
+回答"旧龙是否衰竭、谁在领涨承接、新龙头和中军是谁", 供 ttrade 与 quant 共用(每日14:45调用一次)。
+不扫描全市场个股, 只用三样数据: 东财涨停池/炸板池/跌停池(自带行业) + 行业板块当日涨跌幅。
 判定(step, 纯计算, 回测与实盘共用):
-  ①老龙头: 近 SUCC_LOOKBACK 个交易日内出现过连板高度>=SUCC_LEADER_MIN_LB 的个股; 今日未涨停=断板,
-    断板不超过 SUCC_BREAK_MAX 个交易日(再晚出现的新涨停不算同一次切换)
-  ②龙头切换征兆: 存在断板老龙头 -> 才出承接候选; 有候选时 switch=True
-  ③承接候选: 当日涨停的低位股(连板<=SUCC_CAND_MAX_LB, 自身不是高位老龙头), 且它所属的某个同花顺
-    概念板块当日足够强: 概念内涨停家数>=SUCC_SEC_MIN_ZT、涨停占比>=SUCC_SEC_MIN_DENS、
-    概念成分当日等权涨幅>=SUCC_SEC_MIN_RET(只有个股强而板块大跌的不算)
-    按板块热度分档: 达到 SUCC_STRONG_* 的为强承接档(1), 否则为观察档(2)
-  ④承接池: 候选入池, 自入池日起逐日记录涨跌, 跟踪 SUCC_TRACK_DAYS 个交易日后出池
-概念归属: data/common/succession_concepts.json({代码: [同花顺概念]}, 强势股; 新面孔由 ifind 补查, 见 refresh_concepts)
-用法: 子系统在14:45后调用 daily(now, dry)(结果落盘, 同一天幂等); 任意时刻 pool()/current() 读最近结果。
+  ①旧龙: 状态里只维护一只"当前旧龙"(市场连板最高的涨停股, 连板相同取封单大者)
+  ②衰竭: 龙头衰竭 = 今日断板且当日涨幅<=SUCC_OLD_WEAK_PCT(或炸板/跌停);
+         板块衰竭 = 旧龙所在行业今日无涨停, 或行业当日涨幅<=SUCC_SEC_WEAK_PCT, 或净涨停<=0
+  ③承接: 旧龙衰竭当日(或其后SUCC_WAIT_DAYS个交易日内)找领涨板块: 行业当日涨幅排名靠前且
+         涨停家数>=SUCC_LEAD_MIN_ZT、净涨停>0(板块强); 旧龙板块未衰竭时同一板块也算, 已衰竭则换板块
+  ④选股: 龙头 = 板块内连板最高(相同取封单大)的涨停股; 中军 = 板块内成交额最大且非龙头的涨停股
+     (成交额>=SUCC_MID_MIN_AMT)。两者进承接池, 自入池日起逐日跟踪 SUCC_TRACK_DAYS 个交易日; 新龙头成为新的旧龙
+行业涨幅来源: 东财行业板块实时行情(板块名->BK代码->实时涨幅); 取不到时用"涨停家数/净涨停"代替排名。
+用法: 子系统在14:45后调用 daily(now, dry)(结果落盘, 同一天幂等); 任意时刻 current()/pool() 读最近结果。
 自检: python -m common.succession [--dry] [--date YYYY-MM-DD]
 回测: python lab/tools/succession_bt.py"""
 import datetime
@@ -24,208 +24,197 @@ import config_common as config
 
 DIR = os.path.join(config.DATA_DIR, "common")
 STATE_FILE = os.path.join(DIR, "succession.json")
-CONCEPTS_FILE = os.path.join(DIR, "succession_concepts.json")
-GENERIC = ("样本股", "股通", "融资融券", "同花顺", "MSCI", "富时", "标普", "中证", "国证", "成份股",
-           "成分股", "预增", "预盈", "预减", "预亏", "减持", "增持", "回购", "高送转", "昨日", "涨停",
-           "破净", "参股", "举牌", "股权转让", "百日", "的新股")
-_concepts, _members = {}, {}
-
-
-def set_concepts(m):
-    """设置概念归属 {code: [概念名]}; 剔除无主题意义的名册类概念, 并建立 概念->成分 反查"""
-    global _concepts, _members
-    _concepts = {c: [t for t in (v or []) if t and not any(g in t for g in GENERIC)]
-                 for c, v in m.items()}
-    _members = {}
-    for c, ts in _concepts.items():
-        for t in ts:
-            _members.setdefault(t, []).append(c)
-
-
-def load_concepts():
-    try:
-        set_concepts(json.load(open(CONCEPTS_FILE, encoding="utf-8")))
-    except Exception:
-        set_concepts({})
-    return _concepts
 
 
 # ================= 判定(纯计算, 不联网) =================
-def step(hist, today):
-    """hist: 往日快照(升序, 不含今日) [{"date", "zt": {code: 连板数}}];
-    today: {"date", "zt": {code: 连板数}, "rets": {code: 当日涨幅}}(rets可缺: 缺则不校验板块涨幅)
-    返回 {"date", "leaders": [断板老龙头code], "cands": [候选dict], "switch": bool}"""
-    win = hist[-config.SUCC_LOOKBACK:]
-    hi = {}                                    # code -> [最高连板, 最近一次涨停日在win中的下标]
-    for i, h in enumerate(win):
-        for c, lb in (h.get("zt") or {}).items():
-            if c in hi:
-                hi[c][0] = max(hi[c][0], lb)
-                hi[c][1] = i
-            else:
-                hi[c] = [lb, i]
-    zt = today.get("zt") or {}
-    leaders = [c for c, (lb, i) in hi.items()
-               if lb >= config.SUCC_LEADER_MIN_LB and c not in zt
-               and len(win) - 1 - i < config.SUCC_BREAK_MAX]
-    sec_zt = {}
-    for c in zt:
-        for t in _concepts.get(c) or ():
-            sec_zt[t] = sec_zt.get(t, 0) + 1
-    rets = today.get("rets") or {}
-    if not leaders:                           # 无高位龙头断板 = 没有切换征兆, 不出承接候选
-        return {"date": today["date"], "leaders": [], "cands": [], "switch": False}
-    cands = []
-    for c, lb in zt.items():
-        if lb > config.SUCC_CAND_MAX_LB or hi.get(c, [0])[0] >= config.SUCC_LEADER_MIN_LB \
-                or not _concepts.get(c):
-            continue                           # 本身就是高位老龙头(即使回落到低位板)不算承接候选
-        best = None
-        link = [x for x in leaders if set(_concepts[c]) & set(_concepts.get(x) or ())]
-        if config.SUCC_LINK_EN and not link:   # 开启时: 必须与断板龙头有共同概念(承接同一条主线)
-            continue
-        for t in _concepts[c]:                 # 板块强: 候选自己的概念里取当日最强的一个
-            n = sec_zt.get(t, 0)
-            size = len(_members[t])
-            if n < config.SUCC_SEC_MIN_ZT or n < config.SUCC_SEC_MIN_DENS * size:
-                continue                   # 板块不够强: 概念内涨停家数少/涨停占比低
-            mem = [rets[m] for m in _members[t] if m in rets and m != c]
-            ret = sum(mem) / len(mem) if mem else None
-            if ret is not None and ret < config.SUCC_SEC_MIN_RET:
-                continue                   # 板块大跌: 个股再强也不算
-            # 分档: 1=强承接(板块很热), 2=观察(板块中等热度); 同一候选取更热的档与概念
-            g = 1 if (n >= config.SUCC_STRONG_ZT and n >= config.SUCC_STRONG_DENS * size
-                      and ret is not None and ret >= config.SUCC_STRONG_RET) else 2
-            key = (g, n / size)
-            if not best or key < best["_key"]:
-                best = {"code": c, "lb": lb, "leader": link[0] if link else None, "sec": t,
-                        "sec_zt": n, "sec_ret": ret, "grade": g, "_key": key}
-        if best:
-            best.pop("_key")
-            cands.append(best)
-    cands.sort(key=lambda r: (r["grade"], -r["sec_zt"], r["lb"]))
-    return {"date": today["date"], "leaders": sorted(leaders), "cands": cands,
-            "switch": bool(leaders) and bool(cands)}
+def _key(zt, c):
+    r = zt[c]
+    return (r.get("lb", 1), r.get("fund") or 0)
+
+
+def _as_old(code, zt):
+    r = zt[code]
+    return {"code": code, "name": r.get("name", code), "sec": r["sec"], "lb": r.get("lb", 1),
+            "peak": r.get("lb", 1), "weak_days": 0}
+
+
+def step(old, t):
+    """old: 上一交易日留下的旧龙状态dict(无则None); t: 当日快照
+    {"date", "zt": {code: {"lb","amount","fund","sec","name"}}, "zb": [code], "dt": [code],
+      "pct": {code: 当日涨幅}, "sec_pct": {行业: 板块当日涨幅}}  (zb/dt/pct/sec_pct可缺)
+    返回 {"date","old","dragon_weak","sec_weak","exhaust","lead":[行业dict],"leader","mid","switch","note"}"""
+    zt = t.get("zt") or {}
+    res = {"date": t["date"], "old": None, "dragon_weak": False, "sec_weak": False,
+           "exhaust": False, "lead": [], "leader": None, "mid": None, "switch": False, "note": ""}
+    if not zt:
+        return res
+    ztn = {}
+    for r in zt.values():
+        ztn[r["sec"]] = ztn.get(r["sec"], 0) + 1
+    dt, zb, pct, spct = set(t.get("dt") or ()), set(t.get("zb") or ()), t.get("pct") or {}, t.get("sec_pct") or {}
+    net = {s: n - sum(1 for c in zb if zt.get(c, {}).get("sec") == s) for s, n in ztn.items()}
+    top = max(zt, key=lambda c: _key(zt, c))
+    if not old:
+        res["old"] = _as_old(top, zt)                # 没有旧龙: 以当日最高连板股建立(不是切换信号)
+        return res
+    oc = old["code"]
+    if oc in zt:                                    # 旧龙今日仍涨停
+        cur = zt[oc]
+        if zt[top]["lb"] > cur["lb"]:               # 出现更高连板: 高位股易主
+            res["old"] = _as_old(top, zt)
+            res["note"] = f"高位股易主({zt[top].get('name', top)})"
+            return res
+        res["old"] = dict(old, lb=cur["lb"], peak=max(old.get("peak", 0), cur["lb"]), weak_days=0)
+        return res
+    if old.get("peak", 0) < config.SUCC_LEADER_MIN_LB:   # 从未达到龙头高度, 谈不上衰竭
+        res["old"] = _as_old(top, zt)
+        res["note"] = "旧龙高度不足, 重新建立"
+        return res
+    # ---- 今日断板: 判断龙头与板块是否衰竭 ----
+    p = pct.get(oc)
+    dragon_weak = oc in dt or oc in zb or p is None or p <= config.SUCC_OLD_WEAK_PCT
+    sec = old["sec"]
+    sp = spct.get(sec)
+    sec_weak = (ztn.get(sec, 0) == 0 or net.get(sec, 0) < 0
+                or (sp is not None and sp <= config.SUCC_SEC_WEAK_PCT))
+    res.update(old=old, dragon_weak=dragon_weak, sec_weak=sec_weak, exhaust=dragon_weak)
+    if not dragon_weak:                             # 断板但仍强势: 不算衰竭, 继续观察
+        res["old"] = dict(old, weak_days=0)
+        res["note"] = f"旧龙断板但仍强({p * 100:+.1f}%), 未衰竭"
+        return res
+    cands = [s for s, n in ztn.items()
+             if n >= config.SUCC_LEAD_MIN_ZT and net.get(s, 0) > 0
+             and (not sec_weak or s != sec)
+             and (spct.get(s) is None or spct[s] >= config.SUCC_LEAD_PCT)]
+    cands.sort(key=lambda s: (-(spct.get(s) if spct.get(s) is not None else -9), -ztn[s], -net[s]))
+    res["lead"] = [{"sec": s, "zt": ztn[s], "net": net[s], "pct": spct.get(s)} for s in cands[:config.SUCC_LEAD_N]]
+    if not cands:
+        if old.get("weak_days", 0) < config.SUCC_WAIT_DAYS:    # 当天没找到 -> 次日再找
+            res["old"] = dict(old, weak_days=old.get("weak_days", 0) + 1)
+            res["note"] = "旧龙衰竭, 当日无领涨板块, 次日再找"
+        else:
+            res["old"] = _as_old(top, zt)
+            res["note"] = "旧龙衰竭后无承接, 重新建立旧龙"
+        return res
+    s = cands[0]
+    mem = [c for c in zt if zt[c]["sec"] == s]
+    lc = max(mem, key=lambda c: _key(zt, c))
+    res["leader"] = {"code": lc, "name": zt[lc].get("name", lc), "sec": s, "lb": zt[lc]["lb"],
+                     "amount": zt[lc].get("amount")}
+    rest = [c for c in mem if c != lc]
+    if rest:
+        mc = max(rest, key=lambda c: zt[c].get("amount") or 0)
+        if (zt[mc].get("amount") or 0) >= config.SUCC_MID_MIN_AMT:
+            res["mid"] = {"code": mc, "name": zt[mc].get("name", mc), "sec": s, "lb": zt[mc]["lb"],
+                          "amount": zt[mc].get("amount")}
+    res["switch"] = True
+    res["old"] = _as_old(lc, zt)
+    res["note"] = f"旧龙{old.get('name', oc)}衰竭, 承接板块{s}"
+    return res
 
 
 # ================= 承接池跟踪 =================
-def track(state, res, rets, names):
-    """推进承接池: 已在池的标的记入今日涨跌, 满 SUCC_TRACK_DAYS 日出池; 新候选入池
-    state: 承接池dict {code: {name, enter_date, days:[涨跌...], leader, sec, close}}
-    rets: {code: 当日涨幅}; 返回本次新入池的候选列表"""
-    n = config.SUCC_TRACK_DAYS
+def track(state, res, rets):
+    """推进承接池: 在池标的记入今日涨跌, 满 SUCC_TRACK_DAYS 日出池; 新龙头/中军入池。返回新入池条目"""
     for c in list(state):
         e = state[c]
         if e["enter_date"] != res["date"]:
             e["days"].append(rets.get(c))
-            if len(e["days"]) >= n:
-                e["done"] = True
+            if len(e["days"]) >= config.SUCC_TRACK_DAYS:
                 del state[c]
     new = []
-    for r in res["cands"]:
-        c = r["code"]
-        if c in state:
-            state[c]["hits"] = state[c].get("hits", 0) + 1
-            continue
-        state[c] = {"name": names.get(c, c), "enter_date": res["date"], "days": [], "hits": 1,
-                    "lb": r["lb"], "grade": r.get("grade", 2), "sec": r["sec"], "sec_zt": r["sec_zt"]}
-        new.append(r)
+    for role in ("leader", "mid"):
+        r = res.get(role)
+        if r and r["code"] not in state:
+            state[r["code"]] = {"name": r["name"], "role": "龙头" if role == "leader" else "中军",
+                                "sec": r["sec"], "enter_date": res["date"], "days": []}
+            new.append(dict(r, role=role))
     return new
 
 
 # ================= 实盘入口(14:45) =================
-def _snapshot(rows, asof_hhmmss=None):
-    """东财涨停池原始行 -> {code: 连板数}; asof给定时只保留该时点前封板且炸板不超限的"""
-    zt = {}
-    for x in rows or ():
-        if asof_hhmmss and (int(x.get("fbt") or 999999) > asof_hhmmss
-                            or int(x.get("zbc") or 0) > config.SUCC_MAX_ZB):
-            continue
-        zt[str(x["c"])] = int(x.get("lbc") or 1)
-    return zt
-
-
-def _sector_rets(rows):
-    """概念成分当日涨幅 {code: pct}: 只查"当日涨停股所属概念"的成分, 100只一批"""
+def _sector_pcts(names):
+    """行业板块当日涨幅 {行业名: 涨幅}: 东财 板块名->BK代码->实时行情; 任一步失败返回{}"""
     from common import quotes
-    need = set()
-    for x in rows or ():
-        for t in _concepts.get(str(x["c"])) or ():
-            need.update(_members.get(t, []))
-    need = sorted(need)
-    out = {}
-    for i in range(0, len(need), 100):
+    bks = {}
+    for n in names:
         try:
-            out.update({c: q["pct"] / 100.0 for c, q in quotes.fetch_quotes(need[i:i + 100]).items()})
+            bk = quotes.fetch_board_bk_by_name(n)
+            if bk:
+                bks["90." + bk] = n
+        except Exception:
+            pass
+    out = {}
+    for i in range(0, len(bks), 50):
+        items = list(bks.items())[i:i + 50]
+        try:
+            for k, q in quotes.fetch_quotes([b for b, _ in items]).items():
+                if isinstance(q.get("pct"), (int, float)):
+                    out[dict(items).get(k, k)] = q["pct"] / 100.0
         except Exception:
             pass
     return out
 
 
 def daily(now=None, dry=False, push=True):
-    """14:45判定(每日一次, 幂等): 更新承接池并落盘; 返回状态dict(非交易日/无涨停数据返回None)
-    dry: 不落盘不推送。推送内容: 龙头切换征兆与新入池候选(当日只推一次)"""
+    """14:45判定(每日一次, 幂等): 更新旧龙/承接池并落盘; 返回状态dict(无涨停数据返回None)
+    dry: 不落盘不推送"""
     from common import quotes
     now = now or datetime.datetime.now()
     today = now.strftime("%Y-%m-%d")
     st = _load()
     if not dry and st.get("date") == today:
         return st
-    # 两个子系统都会在14:45后调用: 用锁文件保证同一天只由先到的一方计算与推送
     lock = STATE_FILE + ".lock"
     if not dry and os.path.exists(lock) and time.time() - os.path.getmtime(lock) < 900:
         return None
     if not dry:
         os.makedirs(DIR, exist_ok=True)
         open(lock, "w").close()
-    if not _concepts:
-        load_concepts()
-    rows = quotes.fetch_zt_pool_rows(today)
+    rows = quotes.fetch_pool_rows("zt", today)
     if not rows:
         return None
-    miss = {str(x["c"]): x.get("n") for x in rows      # 新面孔的强势股补查概念归属
-            if str(x["c"]) not in _concepts and x.get("n")}
-    if miss:
-        try:
-            refresh_concepts(miss, deadline=time.time() + config.SUCC_IFIND_BUDGET)
-        except Exception as e:
-            print("[主线承接] 概念补查失败(不影响判定):", str(e)[:60])
-    hist = {h["date"]: h for h in st.get("hist", [])}
-    for i in range(1, config.SUCC_HIST_DAYS + 1):
-        d = (now.date() - datetime.timedelta(days=i)).isoformat()
-        if d not in hist:
-            r = quotes.fetch_zt_pool_rows(d)
-            if r:
-                hist[d] = {"date": d, "zt": _snapshot(r)}
-    hist = [hist[k] for k in sorted(hist) if k < today][-config.SUCC_HIST_DAYS:]
-    zt = _snapshot(rows, int(now.strftime("%H%M%S")))
-    res = step(hist, {"date": today, "zt": zt, "rets": _sector_rets(rows)})
-    names = {str(x["c"]): x.get("n", "") for x in rows}
-    pool = st.get("pool", {})
-    codes = sorted(set(pool) | {r["code"] for r in res["cands"]} | set(res["leaders"]))
-    rets = {}
+    asof = int(now.strftime("%H%M%S"))
+    zt = {str(x["c"]): {"lb": int(x.get("lbc") or 1), "amount": x.get("amount") or 0,
+                        "fund": x.get("fund") or 0, "sec": x.get("hybk") or "其他",
+                        "name": (x.get("n") or "").replace(" ", "")}
+          for x in rows
+          if int(x.get("fbt") or 999999) <= asof and int(x.get("zbc") or 0) <= config.SUCC_MAX_ZB}
+    zb = [str(x["c"]) for x in quotes.fetch_pool_rows("zb", today)]
+    dt = [str(x["c"]) for x in quotes.fetch_pool_rows("dt", today)]
+    old = st.get("old") if (st.get("date") or "") >= _prev_day(today, config.SUCC_STALE_DAYS) else None
+    codes = sorted(set(([old["code"]] if old else []) + list(zt) + list((st.get("pool") or {}).keys())))
+    pct = {}
     for i in range(0, len(codes), 100):
         try:
-            for c, q in quotes.fetch_quotes(codes[i:i + 100]).items():
-                rets[c] = q["pct"] / 100.0
-                if q.get("name"):
-                    names.setdefault(c, q["name"])
+            pct.update({c: q["pct"] / 100.0 for c, q in quotes.fetch_quotes(codes[i:i + 100]).items()
+                        if isinstance(q.get("pct"), (int, float))})
         except Exception:
             pass
-    for r in res["cands"]:
-        r["name"] = names.get(r["code"], r["code"])
-        r["leader_name"] = names.get(r["leader"], r["leader"]) if r.get("leader") else None
-    new = track(pool, res, rets, names)
-    st = {"date": today, "updated": now.strftime("%Y-%m-%d %H:%M:%S"), "hist": hist,
-          "switch": res["switch"], "leaders": [names.get(c, c) for c in res["leaders"]],
-          "cands": res["cands"],
-          "new": [r["code"] for r in new], "pool": pool, "zt_n": len(zt)}
+    t = {"date": today, "zt": zt, "zb": zb, "dt": dt, "pct": pct,
+         "sec_pct": _sector_pcts(sorted({r["sec"] for r in zt.values()}))}
+    res = step(old, t)
+    pool = st.get("pool") or {}
+    new = track(pool, res, pct)
+    st = {"date": today, "updated": now.strftime("%Y-%m-%d %H:%M:%S"), "old": res["old"],
+          "result": {k: res[k] for k in ("dragon_weak", "sec_weak", "exhaust", "lead", "leader",
+                                         "mid", "switch", "note")},
+          "new": new, "pool": pool, "zt_n": len(zt)}
     if not dry:
         _save(st)
-        if push and (new or res["switch"]):
+        if push and (new or res["exhaust"]):
             from common import notify
             notify.send(f"🔁 主线承接 {config.SUCC_TIME} · {today}", format_result(st))
+    if not dry:
+        try:
+            os.remove(lock)
+        except OSError:
+            pass
     return st
+
+
+def _prev_day(today, n):
+    return (datetime.date.fromisoformat(today) - datetime.timedelta(days=n)).isoformat()
 
 
 def _load():
@@ -241,13 +230,13 @@ def _save(st):
 
 
 def current():
-    """最近一次判定结果(文件); 超过3个自然日未更新返回None"""
+    """最近一次判定结果(文件); 超过 SUCC_STALE_DAYS 个自然日未更新返回None"""
     st = _load()
     try:
         age = (datetime.date.today() - datetime.date.fromisoformat(st["date"])).days
     except (KeyError, TypeError, ValueError):
         return None
-    return st if 0 <= age <= 3 else None
+    return st if 0 <= age <= config.SUCC_STALE_DAYS else None
 
 
 def pool():
@@ -256,62 +245,35 @@ def pool():
 
 
 def format_result(st):
-    """判定结果(推送/日志用): 切换征兆 + 强承接候选 + 观察候选 + 承接池跟踪"""
-    ls = "、".join(st.get("leaders", [])[:6]) or "无"
-    lines = [f"龙头切换征兆: {'是' if st.get('switch') else '否'} | 断板老龙头: {ls}"]
-    new = st.get("cands", [])
-    pct = lambda v: "%.2f%%" % (v * 100) if v is not None else "n/a"
-    for g, tag, cap in ((1, "强承接", 10), (2, "观察", 8)):
-        rows = [r for r in new if r.get("grade") == g]
-        if rows:
-            lines.append(f"{tag}候选: " + " | ".join(
-                f"{r.get('name') or r['code']}({r['lb']}板) {r['sec']} 涨停{r['sec_zt']}/板块{pct(r.get('sec_ret'))}"
-                for r in rows[:cap]) + (f" …共{len(rows)}只" if len(rows) > cap else ""))
-        elif g == 1:
-            lines.append("强承接候选: 无")
+    """判定结果(推送/日志用)"""
+    r = st.get("result") or {}
+    o = st.get("old") or {}
+    if r.get("switch"):
+        head = (f"龙头切换: 是 | 旧龙衰竭(龙头{'是' if r.get('dragon_weak') else '否'}/"
+                f"板块{'是' if r.get('sec_weak') else '否'})")
+    elif r.get("exhaust"):
+        head = "龙头切换: 否 | " + ("旧龙已衰竭, 暂无领涨板块, 次日再找" if o else "旧龙衰竭后无承接")
+    else:
+        head = "龙头切换: 否"
+    lines = [head, f"当前旧龙: {o.get('name', '无')}({o.get('sec', '')} {o.get('lb', 0)}板)"
+             + (f" {r['note']}" if r.get("note") else "")]
+    if r.get("lead"):
+        lines.append("领涨板块: " + " | ".join(
+            f"{x['sec']} 涨停{x['zt']}"
+            + (f" 板块{x['pct'] * 100:+.2f}%" if x.get("pct") is not None else "") for x in r["lead"]))
+    for role in ("leader", "mid"):
+        x = r.get(role)
+        if x:
+            lines.append(f"{'新龙头' if role == 'leader' else '中军'}: {x['name']}({x['lb']}板, "
+                         f"成交额{(x['amount'] or 0) / 1e8:.1f}亿) @ {x['sec']}")
     p = st.get("pool") or {}
-    old = [e for e in p.values() if e["enter_date"] != st.get("date") and e.get("grade") == 1]
+    old = [e for e in p.values() if e["enter_date"] != st.get("date")]
     if old:
-        lines.append("强承接池跟踪: " + " | ".join(
-            f"{e['name']}({e['enter_date'][5:]}入池)"
-            f"{''.join('%+.0f ' % (x * 100) for x in e['days'] if x is not None)}"
-            for e in old[:10]))
-    lines.append(f"承接池共{len(p)}只(跟踪{config.SUCC_TRACK_DAYS}个交易日, 强承接"
-                 f"{sum(1 for e in p.values() if e.get('grade') == 1)}只)")
+        lines.append("承接池跟踪: " + " | ".join(
+            f"{e.get('name')}({e.get('role', '')},{e['enter_date'][5:]})"
+            f"{''.join('%+.1f ' % (v * 100) for v in e['days'] if v is not None)}" for e in old[:8]))
+    lines.append(f"承接池共{len(p)}只(跟踪{config.SUCC_TRACK_DAYS}个交易日)")
     return "\n".join(lines)
-
-
-# ================= 概念归属周更(ifind; 只查近期出现过2板以上的强势股) =================
-def refresh_concepts(names, deadline=None):
-    """names: {code: 名称} 待查股票; 结果合并写入CONCEPTS_FILE。返回新增条数"""
-    from common import ifind
-    if not ifind.available():
-        return 0
-    have = dict(_concepts) if _concepts else load_concepts()
-    todo = sorted(c for c in names if c not in have and names[c])
-    ns = list(todo)
-    clean = {c: names[c].replace(" ", "") for c in ns}
-    by = {clean[c]: c for c in ns}
-    for i in range(0, len(ns), 10):
-        if deadline and time.time() > deadline:
-            break
-        grp = ns[i:i + 10]
-        try:
-            head, rs = ifind._md_table(ifind.answer_tables(ifind.call(
-                "stock", "get_stock_info",
-                {"query": "、".join(clean[c] for c in grp) + "的所属同花顺概念指数"}))[0])
-        except (RuntimeError, IndexError, KeyError):
-            continue
-        ci = ifind._col(head, "所属同花顺概念指数")
-        for c in grp:
-            have.setdefault(c, [])
-        for r in rs:
-            if ci is not None and len(r) > ci and r[1].replace(" ", "") in by:
-                have[by[r[1].replace(" ", "")]] = [x.strip() for x in r[ci].split(",") if x.strip()]
-    set_concepts(have)
-    os.makedirs(DIR, exist_ok=True)
-    json.dump(_concepts, open(CONCEPTS_FILE, "w", encoding="utf-8"), ensure_ascii=False)
-    return len(todo)
 
 
 if __name__ == "__main__":

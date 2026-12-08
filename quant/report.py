@@ -325,31 +325,38 @@ def _mainline_section(res):
 
 
 def _succ_section(st):
-    """日报"主线承接"节(2026-12-07): 结果来自 common/succession.py(14:45判定, 与ttrade共用)"""
+    """日报"主线承接"节: 结果来自 common/succession.py(14:45判定, 与ttrade共用)"""
     body = notify.sec("主线承接")
     if not st:
         return body + notify.colored("承接判定不可用(今日14:45未计算)", config.C_GRAY)
-    body += notify.colored(
-        f"{st['date']} 14:45判定: 龙头切换征兆{'是' if st.get('switch') else '否'}; 断板老龙头: "
-        + ("、".join(st.get("leaders", [])[:6]) or "无"), config.C_RED if st.get("switch") else config.C_GRAY)
-    cands = st.get("cands", [])
-    if cands:
-        body += notify.table(
-            ["承接候选", "档位", "连板", "所属概念", "概念涨停数", "板块当日"],
-            [[r.get("name") or r["code"], "强承接" if r.get("grade") == 1 else "观察",
-              f"{r['lb']}板", r["sec"], r["sec_zt"],
-              ("%.2f%%" % (r["sec_ret"] * 100)) if r.get("sec_ret") is not None else "n/a"]
-             for r in cands[:12]])
-    else:
-        body += notify.colored("承接候选: 无", config.C_GRAY)
+    r = st.get("result") or {}
+    o = st.get("old") or {}
+    state = ("旧龙衰竭(龙头%s/板块%s), 承接板块%s" % (
+        "是" if r.get("dragon_weak") else "否", "是" if r.get("sec_weak") else "否",
+        (r.get("leader") or {}).get("sec") or "待定")) if r.get("exhaust") else "无切换"
+    body += notify.colored(f"{st['date']} 14:45判定: 龙头切换{'是' if r.get('switch') else '否'}; {state}",
+                           config.C_RED if r.get("switch") else config.C_GRAY)
+    body += notify.colored(f"当前旧龙: {o.get('name', '无')}({o.get('sec', '')} {o.get('lb', 0)}板)"
+                           + (f" {r['note']}" if r.get("note") else ""), config.C_GRAY)
+    rows = []
+    for role, label in (("leader", "新龙头"), ("mid", "中军")):
+        x = r.get(role)
+        if x:
+            rows.append([label, x["name"], f"{x['lb']}板", x["sec"],
+                         "%.1f亿" % ((x["amount"] or 0) / 1e8)])
+    if r.get("lead"):
+        rows += [["领涨板块", x["sec"], f"涨停{x['zt']}", "", "板块%+.2f%%" % (x["pct"] * 100)
+                  if x.get("pct") is not None else ""] for x in r["lead"]]
+    if rows:
+        body += notify.table(["角色", "名称", "连板", "行业", "成交额/板块涨幅"], rows)
     p = [e for e in (st.get("pool") or {}).values() if e["enter_date"] != st["date"]]
     if p:
-        p.sort(key=lambda e: (e.get("grade", 2), e["enter_date"]))
-        body += notify.colored("承接池跟踪(入池日收盘起逐日涨跌, 共%d只, 前12只按档位):" % len(p), config.C_GRAY)
+        p.sort(key=lambda e: e["enter_date"])
+        body += notify.colored("承接池跟踪(入池日收盘起逐日涨跌, 共%d只, 前12只):" % len(p), config.C_GRAY)
         body += notify.table(
-            ["标的", "档位", "入池日", "逐日"],
-            [[e["name"], "强" if e.get("grade") == 1 else "观察", e["enter_date"][5:],
-              " ".join("%+.1f" % (x * 100) if x is not None else "n/a" for x in e["days"])] for e in p[:12]])
+            ["标的", "角色", "入池日", "逐日"],
+            [[e["name"], e["role"], e["enter_date"][5:],
+              " ".join("%+.1f" % (v * 100) if v is not None else "n/a" for v in e["days"])] for e in p[:12]])
     return body
 
 
