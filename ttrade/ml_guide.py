@@ -20,6 +20,7 @@ import json
 import os
 
 from ttrade import config_ttrade as config
+from common import mkt_judge
 from common import notify
 from common import quotes
 from ttrade import news_radar
@@ -118,10 +119,16 @@ def _notify_preds(rec, names):
         nm = f"{names.get(c, '')}({c})"
         (ups if v.get("pred") == 1 else dns).append(nm)
     until = max((v.get("until", "") for v in rec["preds"].values()), default="")
+    lines = [f"📊 训练数据: 每只3个月日线(截至{until}收盘)+隔夜新闻分, 无未来函数"]
+    mk = rec.get("market")
+    if mk:
+        lines.insert(0, notify.colored(
+            notify.bold(f"🧭 大盘大方向·{mkt_judge.DIR_CN[mk['direction']]}"
+                        f"({mk['score']:+d}/{mk['max_score']}, 截至{mk['asof']}): ")
+            + mk["guidance"], config.C_ORANGE))
     notify.send(
         f"🤖 v3 SVM日频方向预测·已生成 ({rec['date']})",
-        "<br>".join([
-            f"📊 训练数据: 每只3个月日线(截至{until}收盘)+隔夜新闻分, 无未来函数",
+        "<br>".join(lines + [
             notify.colored(notify.bold("📈 预测涨·今日正T为主(禁反T卖出腿): ")
                            + ("、".join(ups) or "无"), config.C_RED),
             notify.colored(notify.bold("📉 预测跌·今日反T为主(禁正T买入+禁网格回补): ")
@@ -130,14 +137,26 @@ def _notify_preds(rec, names):
                            config.C_GRAY)]))
 
 
-def train_day(state, tplan, now, dry=False):
-    """交易日9:00入口: 重训当日方向预测并落盘(幂等: 文件date==今日跳过)
-    训练数据 = 3个月日线(dt严格早于今日) + 隔夜新闻分(news_history, 8:45已生成)"""
+def train_day(state, tplan, now, dry=False, force=False):
+    """交易日9:00入口: 先做大盘大方向预估, 再重训当日方向预测并落盘
+    (幂等: 文件date==今日跳过; force=True 强制重训, 用于当日补跑/口径变更后重算)
+    训练数据 = 3个月日线(dt严格早于今日) + 隔夜新闻分(news_history, 8:45已生成)
+    大方向 = common.mkt_judge(截至昨收的六指数+资金流+市场宽度), 随预测一并落盘推送"""
     if not getattr(config, "V3_ML_EN", False):
         return
     td = now.strftime("%Y-%m-%d")
-    if _load().get("date") == td:
+    if not force and _load().get("date") == td:
         return                          # 今日已训, 幂等
+    # 每天做T策略之前先做大方向预估(2026-12-09用户要求): 个股方向预测必须挂在大盘环境之上
+    mkt = None
+    try:
+        mkt = mkt_judge.judge()
+        if mkt:
+            print("[大盘大方向] " + mkt_judge.brief(mkt))
+        else:
+            print("[大盘大方向] 数据不足(无研判缓存), 本次不带大方向")
+    except Exception as e:
+        print("[大盘大方向] 研判失败(不阻断训练):", e)
     names = news_radar.names_of(state, tplan)
     nzh = news_radar.load_history()     # 隔夜新闻汇总档(训练与预测共用一份)
     preds = {}
@@ -167,7 +186,7 @@ def train_day(state, tplan, now, dry=False):
         print(f"[DRY] ML日预测({td})未落盘")
         return
     rec = {"date": td, "generated": now.strftime("%Y-%m-%d %H:%M"),
-           "preds": preds}
+           "market": mkt, "preds": preds}
     os.makedirs(config.TT_DATA_DIR, exist_ok=True)
     with open(_ML_PATH, "w", encoding="utf-8") as f:
         json.dump(rec, f, ensure_ascii=False, indent=1)

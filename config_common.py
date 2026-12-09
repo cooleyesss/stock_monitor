@@ -178,6 +178,11 @@ C_GRAY = "#8a8f99"   # 中灰: 平盘/备注(pushplus H5页为白底, 浅灰看�
 # False: 一键回滚旧版(蓝左条标题+全边框深表头表格)
 PUSH_STYLE_V2 = True
 
+# 日报是否推送完整文字版(2026-12-09 用户要求: 默认仍推完整版, 个性化在 config_local 关掉)
+# False = 只推一条"日报已生成"摘要(日期/关键盈亏/看板文件名), 正文仍全量生成并归档看板
+QUANT_PUSH_TEXT = True      # 量化子系统日报
+TT_PUSH_TEXT = True         # 日内T子系统收盘日报
+
 # ---------------- 东财行情多节点 ----------------
 QUOTE_HOSTS = [
     "https://push2.eastmoney.com",
@@ -206,8 +211,19 @@ TX_MKLINE_HOST = "https://ifzq.gtimg.cn"      # 分钟K: /appstock/app/kline/mkl
 SINA_KLINE_URL = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
 SINA_HQ_HOST = "https://hq.sinajs.cn"         # 实时: /list=sh600036,sz000001(GBK编码)
 SINA_HQ_BATCH = 60                            # 实时批量每请求标的数上限(防URL过长)
+# baostock 第四级兜底(2026-12-08): 收盘后日K/5/15/30/60分钟K完整, 指数覆盖全, 无盘中形成bar
+# 日线默认不复权(baostock adjustflag=3 即qfq前复权与东财fqt=1口径一致)
+# 代码映射: 东财 code -> "sh.xxxxxx"/"sz.xxxxxx"/"bj.xxxxxx"; 指数 999999 -> sh.000001, 90.BKxxxx baostock无对应
+BAOSTOCK_ADJUST = "3"                          # 3=前复权(qfq)与东财fqt=1/腾讯fqkline口径对齐; 1后复权 2不复权
 EM_FAIL_BREAK = 3           # 东财K线连续失败N次 -> 本进程内熔断, 直接走腾讯(避免每次白等6秒)
 EM_DOWN_SEC = 900           # 熔断静默秒数(到期后再探一次东财; 探测只给1轮, 失败立即续熔断)
+TX_FAIL_BREAK = 1           # 腾讯K线全节点失败N次 -> 本进程内熔断(全节点501属WAF封禁, 重试无意义)
+TX_DOWN_SEC = 900           # 腾讯熔断静默秒数(期间直接走新浪; 到期后再探一次, 失败立即续熔断)
+SINA_FAIL_BREAK = 1         # 新浪K线全节点失败N次 -> 熔断(TLS/代理故障时重试同价失败)
+SINA_DOWN_SEC = 900         # 新浪熔断秒数(期间直接走baostock)
+BS_FAIL_BREAK = 1           # baostock登录/取数失败N次 -> 熔断
+BS_DOWN_SEC = 60            # baostock熔断秒数(官方服务偶尔维护, 静默1分钟再探)
+GLOBAL_FAIL_WINDOW_SEC = 180  # 所有K线源连续失败累计超过此秒数且期间无任何成功, 直接报错终止
 # 板块/全市场列表(clist)节点: 实测仅 http 协议可用(https 被拒 RemoteDisconnected)
 CLIST_HOSTS = [
     "http://push2.eastmoney.com",

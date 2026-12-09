@@ -44,6 +44,14 @@ def main():
     p.add_argument("--no-dashboard", action="store_true",
                    help="不生成 dashboard_quant.html")
     args = p.parse_args()
+    # 临时暂停开关(2026-12-09): data/quant/_skip_YYYYMMDD.flag 存在则跳过当日日跑,
+    # 用于"改版期间先不发旧版日报"; 推进/推送/dashboard 全部跳过, 不推进账户状态
+    import os
+    skip = os.path.join(os.path.dirname(account.STATE_PATH),
+                        "_skip_" + datetime.date.today().strftime("%Y%m%d") + ".flag")
+    if os.path.exists(skip):
+        print(f"[暂停] 检测到 {os.path.basename(skip)}, 今日量化日跑跳过(不推进/不推送/不看板)")
+        return 0
     _wait_eod_settled()                 # 收盘自动跑等待数据落定(手动跑不受影响)
     if args.init:
         import os

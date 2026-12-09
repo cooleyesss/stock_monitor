@@ -767,6 +767,21 @@ def eod_dashboard_only(state, now):
         print("[日内T看板] 生成失败:", e)
 
 
+def _short_eod_msg(title, summary):
+    """收盘日报"已生成"摘要(TT_PUSH_TEXT=False): 只报状态与关键数字, 不推正文"""
+    def _f(k):
+        v = summary.get(k)
+        return v if isinstance(v, (int, float)) else 0.0
+    lines = [f"今日做T净 {_f('t_pnl_net'):+,.2f} · 累计净 {_f('cum_net'):+,.2f}",
+             f"总资产 {_f('total_asset'):,.2f}"]
+    try:
+        from ttrade import dashboard as _dash
+        lines.append("看板 " + _dash.DASH_PATH.replace("\\", "/").rsplit("/", 1)[-1])
+    except Exception:
+        pass
+    return title + " 已生成", "<br>".join(lines)
+
+
 def do_eod(state, now, dry=False):
     tplan = tstate.load_t_plan()
     from ttrade.runner import collect_codes   # 局部导入避免循环(该函数在 ttrade/runner.py)
@@ -795,7 +810,11 @@ def do_eod(state, now, dry=False):
         print("=== 报告正文 ===")
         print(plain)
         return True
-    notify.send(title, html)
+    # 推送分流(2026-12-09 用户要求): TT_PUSH_TEXT=False 时只发"日报已生成"摘要
+    if getattr(config, "TT_PUSH_TEXT", True):
+        notify.send(title, html)
+    else:
+        notify.send(*_short_eod_msg(title, summary))
     state["daily_history"].append(summary)
     state["eod_sent"] = td
     tstate.save_state(state)

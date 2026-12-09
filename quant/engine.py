@@ -16,6 +16,7 @@
 单独评估某个策略: python run_strategy.py quant <插件名> [--date 2026-12-02]"""
 import copy
 import datetime
+import os
 
 import config_quant as config
 from common import notify, quotes, theme
@@ -26,6 +27,15 @@ from quant.strategies.entry import _drop_forming_bar, _prune_day_plan
 from quant.strategies.pool import _pool_best
 
 KLT_DAILY, BARS_LMT = 101, 120      # 日K, 120根(覆盖MA60+动量)
+
+
+def _short_daily_msg(title, total, chg, n_fills, dash_path=None):
+    """日报"已生成"摘要(QUANT_PUSH_TEXT=False): 只报状态与关键数字, 不推正文"""
+    chg_txt = f" · 较昨日{chg:+,.2f}" if isinstance(chg, (int, float)) else ""
+    lines = [f"总资产 {total:,.2f}{chg_txt}", f"本次成交 {n_fills} 笔"]
+    if dash_path:
+        lines.append("看板 " + os.path.basename(dash_path))
+    return title.replace("日报", "日报已生成"), "<br>".join(lines)
 
 
 def _record_equity(state, rep_date, total):
@@ -112,9 +122,22 @@ def run(dry=False, push=True, now=None, dash=True):
         menv = report._mkt_env(state, _ib, rep_date)
     except Exception as e:
         print("[量化] 市场环境(信息层)生成失败:", e)
+    mview = None                                  # 大盘研判(信息层): 失败不阻断主流程
+    try:
+        from common import mkt_view
+        mview = mkt_view.view(asof=str(rep_date))
+    except Exception as e:
+        print("[量化] 大盘研判(信息层)生成失败:", e)
+    mflow = None                                  # 主线演变脉络(信息层): 同上
+    try:
+        from common import mainline_flow
+        mflow = mainline_flow.build(days=5, save=True)
+    except Exception as e:
+        print("[量化] 主线演变脉络生成失败:", e)
     idle_reason = report._idle_cash_reason(state, cal, rep_date, sel=sel, menv=menv)
     body, total, chg = report.build_report(state, fills, last_closes, rep_date, sel, stale, plans,
-                                           obs=obs, cal=cal, menv=menv, theme=ctx.theme)
+                                           obs=obs, cal=cal, menv=menv, theme=ctx.theme,
+                                           mview=mview, mflow=mflow)
     _record_equity(state, rep_date, total)          # 逐日权益(供dashboard画曲线)
     account.append_log(
         f"===== 量化日报 {rep_date} ===== 总资产{total:,.2f} "
@@ -127,7 +150,8 @@ def run(dry=False, push=True, now=None, dash=True):
                                         rep_date=rep_date, sel=sel, now=now,
                                         before=before, plans=plans,
                                         rebal_info=rebal_info, obs=obs, menv=menv,
-                                        idle_reason=idle_reason)
+                                        idle_reason=idle_reason,
+                                        mview=mview, mflow=mflow)
         except Exception as e:
             print("[量化] dashboard生成失败:", e)
     title = f"📊 量化独立账户日报 {rep_date}"
@@ -174,7 +198,12 @@ def run(dry=False, push=True, now=None, dash=True):
         if dash_path:
             print(f"  dashboard -> {dash_path}")
         return body            # 2026-11-23: dry分支返回报告正文(供重出/追加消息面复用)
-    notify.send(title, body)
+    # 推送分流(2026-12-09 用户要求): QUANT_PUSH_TEXT=False 时只发"日报已生成"摘要,
+    # 正文仍全量生成并写入看板/归档, 仅省掉微信文字版
+    if getattr(config, "QUANT_PUSH_TEXT", True):
+        notify.send(title, body)
+    else:
+        notify.send(*_short_daily_msg(title, total, chg, len(fills or []), dash_path))
     if dash_path:
         account.append_log(f"{rep_date} dashboard -> {dash_path}", dry=dry)
     return True

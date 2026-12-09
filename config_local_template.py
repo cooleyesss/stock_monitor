@@ -9,6 +9,11 @@ config_common.py 末尾会自动加载 config_local.py 覆盖默认值;
 
 # ---- 微信推送 / AI守门凭证(必配才有推送与AI) ----
 PUSHPLUS_TOKEN = ""             # PushPlus 官网获取的推送令牌
+
+# 日报推送形态(2026-12-09 新增, 默认True=推完整文字版)
+#   False -> 只推"日报已生成"摘要(日期/关键盈亏/看板文件名), 正文仍全量生成并归档
+# QUANT_PUSH_TEXT = False       # 量化子系统日报
+# TT_PUSH_TEXT = False          # 日内T子系统收盘日报
 DEEPSEEK_API_KEY = ""           # DeepSeek 平台 API Key
 
 # ---- 本机路径(按需覆盖) ----

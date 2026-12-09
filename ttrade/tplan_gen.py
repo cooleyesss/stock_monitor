@@ -29,6 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ttrade import config_ttrade as config
 from common import quotes, notify
+from common import mkt_judge
 from ttrade import state as tstate
 from core.indicators import build_ind
 from ttrade import auction
@@ -231,6 +232,13 @@ def generate_daily_plan(now=None, dry=False):
         print("[t_plan] 大盘竞价获取失败(跳过因子B):", e)
     mkt = mkt_q.get(config.REGIME_INDEX_ALIAS) or (next(iter(mkt_q.values())) if mkt_q else None)
     mkt_pct = mkt.get("pct") if mkt else None
+    # 大盘大方向预估(2026-12-09): 做T计划生成前先定方向, 结论随9:26推送给用户
+    mkt_j = None
+    try:
+        mkt_j = mkt_judge.judge()
+        print("[大盘大方向] " + mkt_judge.brief(mkt_j))
+    except Exception as e:
+        print("[大盘大方向] 研判失败(不阻断计划生成):", e)
     all_notes, generated = [], 0
     for k, row in enumerate(rows):
         code, name = row["code"], row.get("name") or row["code"]
@@ -268,20 +276,44 @@ def generate_daily_plan(now=None, dry=False):
         all_notes.append((code, name, notes))
     if dry:
         print(f"[DRY] t_plan 生成 {generated}/{len(rows)}只有调整, 大盘竞价={mkt_pct}%")
+        if mkt_j:
+            print("[DRY] " + mkt_judge.brief(mkt_j))
         for c, n, notes in all_notes:
             print(f"  {c} {n}:")
             for x in notes:
                 print(f"    - {x}")
         return all_notes
     auction._rows_to_plan_file(rows)
-    _push_report(all_notes, rows, generated, mkt_pct)
+    _push_report(all_notes, rows, generated, mkt_pct, mkt_j=mkt_j)
     print(f"[t_plan {now.strftime('%H:%M:%S')}] {generated}/{len(rows)}只有调整, "
           f"已写入 {config.T_PLAN_CSV}")
     return all_notes
 
 
-def _push_report(all_notes, rows, generated, mkt_pct):
-    """9:26 计划推送: HTML彩色表格(深蓝灰底表头, 低吸绿/高抛红/止损橙)"""
+def _code_ver():
+    """代码版本标识: 监控进程加载的源码(ttrade/common/core)中最新修改的文件;
+    进程启动早于该修改 = 内存里仍是旧代码(2026-12-08监控进程早于tplan_gen改动却未察觉)"""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    latest, name = None, ""
+    for sub in ("ttrade", "common", "core"):
+        d = os.path.join(root, sub)
+        for r, _dirs, files in os.walk(d):
+            for f in files:
+                if f.endswith(".py"):
+                    mt = os.path.getmtime(os.path.join(r, f))
+                    if latest is None or mt > latest:
+                        latest, name = mt, f
+    if latest is None:
+        return ""
+    ver = f"代码版本 {datetime.datetime.fromtimestamp(latest):%m-%d %H:%M}({name})"
+    if config.PROC_START.timestamp() < latest:
+        ver += notify.colored("⚠进程早于代码未重启", config.C_ORANGE)
+    return ver
+
+
+def _push_report(all_notes, rows, generated, mkt_pct, mkt_j=None):
+    """9:26 计划推送: HTML彩色表格(深蓝灰底表头, 低吸绿/高抛红/止损橙)
+    mkt_j: common.mkt_judge 的大盘大方向结论(2026-12-09), 置于表格上方作为当日前提"""
     def _num(v):
         return "—" if v is None else f"{v:.2f}"
 
@@ -310,7 +342,12 @@ def _push_report(all_notes, rows, generated, mkt_pct):
             row.get("T类型") or "—",
             note_html,
         ])
-    content = (notify.sec(f"t_plan 自动生成 · {generated}/{len(rows)} 只有调整{mkt_txt}")
+    mkt_line = ""
+    if mkt_j:
+        mkt_line = notify.colored("🧭 " + mkt_judge.brief(mkt_j), config.C_ORANGE) + "<br>"
+    content = (notify.sec(f"t_plan 自动生成 · {generated}/{len(rows)} 只有调整{mkt_txt}"
+                          f" · {_code_ver()}")
+               + mkt_line
                + notify.table(["代码", "名称", "低吸区", "高抛区", "止损线",
                                "T价差", "T类型", "调整说明"], trows))
     try:

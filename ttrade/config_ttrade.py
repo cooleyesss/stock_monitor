@@ -6,8 +6,12 @@
 VOTE_*/MACD1M_*/ANOM_*), 那些工具必须写 `from ttrade import config_ttrade as config`;
 若写 `from ttrade.config_ttrade import *` 则拿到的是导入期快照, 改写无效。
 """
+import datetime
+
 import config_common
 from config_common import *
+
+PROC_START = datetime.datetime.now()   # 本模块导入时刻≈监控进程启动时刻(9:26推送的代码版本标识用)
 
 # ---------------- 运行参数 ----------------
 REFRESH_SECONDS = 60        # 交易时段行情刷新间隔(秒); 信号AI仅在首次触发时调用一次

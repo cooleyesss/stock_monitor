@@ -474,6 +474,46 @@ def today_t_summary_html(state):
 
 
 # ---------------- 收盘报告 ----------------
+def _review_section():
+    """自动反省(2026-12-08): 最近一个完整交易日的「急拉≥6%未卖出」「平开弃做」清单
+    (算法与数据见bt_ttrade.review_recent, 只读); 失败不阻断日报 -> (日期, 纯文本行, HTML)"""
+    try:
+        from ttrade import bt_ttrade as bt
+        ds, rows, _pool = bt.review_recent(days=1)
+    except Exception as e:
+        print("[自动反省] 生成失败:", e)
+        return "", ["── 自动反省: 数据获取失败 ──"], \
+            "<div style='color:#bbbbbb;font-size:12px;'>自动反省: 数据获取失败</div>"
+    d = ds[-1] if ds else ""
+    su = [r for (dd, _c), r in rows.items() if dd == d and "spike_unsold" in r["kinds"]]
+    fl = [r for (dd, _c), r in rows.items() if dd == d and "flat_idle" in r["kinds"]]
+    up = sum(1 for r in fl if r["close"] > 0)
+    thr = bt.REVIEW_SPIKE_PCT
+    P = [f"── 自动反省({d}): 急拉≥{thr:.0f}%未卖出{len(su)}只 | "
+         f"平开弃做{len(fl)}只(收盘上涨{up}只) ──"]
+    P += [f"急拉未卖 {r['name']}: 最高{r['hi'] * 100:+.2f}%({r['hi_t']}) "
+          f"收盘{r['close'] * 100:+.2f}% 峰顶→收盘{r['fade'] * 100:+.2f}%" for r in su]
+    P += [f"平开弃做 {r['name']}: gap{r['gap'] * 100:+.2f}% "
+          f"最高{r['hi'] * 100:+.2f}% 最低{r['lo'] * 100:+.2f}% "
+          f"收盘{r['close'] * 100:+.2f}%" for r in fl]
+    pct = lambda v: notify.colored(f"{v * 100:+.2f}%", notify.pnl_color(v))
+    H = [notify.sec(f"🔎 自动反省({d})")]
+    if su:
+        H.append(notify.table(
+            [f"急拉≥{thr:.0f}%未卖出", "竞价gap", "最高涨幅", "见顶", "收盘", "峰顶→收盘"],
+            [[r["name"], pct(r["gap"]), pct(r["hi"]), r["hi_t"], pct(r["close"]),
+              pct(r["fade"])] for r in su]))
+    if fl:
+        H.append(notify.table(
+            ["平开弃做(当日零成交)", "竞价gap", "最高", "最低", "收盘"],
+            [[r["name"], pct(r["gap"]), pct(r["hi"]), pct(r["lo"]), pct(r["close"])]
+             for r in fl]))
+    if not su and not fl:
+        H.append("<div style='color:#bbbbbb;font-size:12px;'>"
+                 "当日无急拉未卖出、无平开弃做</div>")
+    return d, P, "".join(H)
+
+
 def build_eod_summary(state, prices, now):
     """生成收盘报告, 返回 (title, html, plain, summary_dict)"""
     td = state["today"]
@@ -595,6 +635,7 @@ def build_eod_summary(state, prices, now):
                     or s["wait"] or s["floating"])
 
     # ---- 纯文本版(日志/控制台) ----
+    rev_d, rev_p, rev_h = _review_section()
     P = []
     P.append(f"── 今日做T总览 ({len(trades)}笔, 总分) ──")
     if not grp_order:
@@ -634,6 +675,7 @@ def build_eod_summary(state, prices, now):
             if l0[0] and l0[0] != f0[0]:
                 line += f" -> 收盘前: {l0[0]}"
             P.append(line)
+    P += rev_p
     if ai_line:
         P.append(ai_line)
     P.append(f"── 累计做T盈亏(自{state['init_date']}起, 含未回补浮动) ──")
@@ -730,6 +772,7 @@ def build_eod_summary(state, prices, now):
                           notify.colored(last_txt, config.C_GRAY)])
         H.append(notify.sec("🔍 未成交原因(今日零成交股票)"))
         H.append(notify.table(["股票", "首次判定(时间)", "收盘前状态"], irows))
+    H.append(rev_h)
     if ai_line:
         H.append(f"<div style='color:#bbbbbb;font-size:12px;'>{ai_line}</div>")
     H.append(notify.sec(f"累积做T盈亏(自{state['init_date']}起, 含未回补浮动)"))
@@ -785,6 +828,15 @@ def build_eod_summary(state, prices, now):
         H.append(f"<div style='color:#e67e22;font-size:12px;'>"
                  f"⚠️ 今日有{n_skip}次信号因资金/持股不足跳过(明细见成交记录)"
                  f"</div>")
+
+    # 大盘研判/主线脉络(信息层, 2026-12-09): 与量化侧读同一份公共缓存, 失败不阻断T侧日报
+    try:
+        from common import mkt_render, mainline_flow, mkt_view
+        _brief = mkt_render.brief(mkt_view.view(asof=td), mainline_flow.build(days=5, save=True))
+        if _brief:
+            H.append(_brief)
+    except Exception as _e:
+        print(f"[TT] 大盘研判节生成失败(已跳过): {str(_e)[:80]}")
 
     title = (f"📊做T模拟盘 {now.strftime('%m-%d')} | "
              f"今日净{fmt_pnl(net_today)} "

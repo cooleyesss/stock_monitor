@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ttrade import config_ttrade as config
 from common import quotes, notify
+from common import mkt_judge
 from ttrade import state as tstate
 from ttrade import account
 from ttrade import vote
@@ -172,6 +173,13 @@ def repredict(state, now=None, dry=False):
         return []
     td = now.strftime("%Y-%m-%d")
     regime_bad, regime_why = _regime_bad(now) if config.QUANT_ENABLED else (False, "")
+    # 大盘大方向(2026-12-09): 午盘重预测同样先看大盘, 结论随摘要推送
+    mkt_j = None
+    try:
+        mkt_j = mkt_judge.judge()
+        print("[大盘大方向] " + mkt_judge.brief(mkt_j))
+    except Exception as e:
+        print("[大盘大方向] 午盘研判失败(不阻断):", e)
 
     orig_rows = _plan_to_rows(plan)
     new_rows, all_notes, shapes = [], [], {}
@@ -218,6 +226,8 @@ def repredict(state, now=None, dry=False):
     lines = [f"11:31 午盘重预测 · {len(new_rows)}只票 / {n_adj}项调整"]
     if regime_why:
         lines.append(f"大盘: {regime_why}")
+    if mkt_j:
+        lines.append("🧭 " + mkt_judge.brief(mkt_j))
     for c, n, note in all_notes:
         lines.append(f"  • {c} {n}: {note}")
     try:

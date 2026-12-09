@@ -245,7 +245,7 @@ def _holdings_change(before, state, fills, rep_date, stocks, bars_map):
 
 def build(state, bars_map=None, fills=None, rep_date=None, sel=None, now=None,
           path=None, before=None, plans=None, rebal_info=None, obs=None, menv=None,
-          idle_reason=None):
+          idle_reason=None, mview=None, mflow=None):
     """生成 dashboard_quant.html(实盘+回测合并); 返回文件路径
     before: 引擎推进前的状态深拷贝(用于当日持仓变化); None则不出该区
     menv: 市场环境快照(engine._mkt_env, 信息层展示, 不参与决策)
@@ -356,6 +356,8 @@ def build(state, bars_map=None, fills=None, rep_date=None, sel=None, now=None,
                                for e in (obs[0] or [])]}
                      if obs and (obs[0] or obs[1]) else None),
             "menv": menv,
+            "mview": mview,
+            "mflow": mflow,
         },
         "bt": bt_payload,
     }
@@ -470,6 +472,9 @@ border-radius:8px;padding:10px 12px;color:#f0c89a;font-size:13px;margin:10px 0}
 
 <h2>实盘 · 市场环境 (大盘与持仓板块 · 信息层)</h2>
 <div id="menv"></div>
+<h2>实盘 · 主线脉络与大盘研判 (信息层)</h2>
+<div id="mlflow"></div>
+<div id="mview"></div>
 
 <h2 class="btsec">回测 · 分层结果对比</h2>
 <table class="btsec" id="btbl"></table>
@@ -898,6 +903,71 @@ window.__qs_state={};
     <td>${e.hits}</td><td>${e.extreme?'<span style="color:var(--amber)">⚠连板极端</span>':'<span class="mut">-</span>'}</td></tr>`;}
   b+='</table>';}
  el.innerHTML=b;})();
+
+// ---------- 主线脉络时间轴 + 大盘研判会诊(信息层) ----------
+(function(){
+  const F=Q.mflow, V=Q.mview;
+  const elF=document.getElementById('mlflow'), elV=document.getElementById('mview');
+  const UP='#e74c3c', DN='#27ae60', GY='#8a909a';
+  const RED={'bull':UP,'bear':DN};
+  const STC={'退潮':DN,'逆势':UP,'扩张':UP,'常态':GY};
+  if(elF){
+    const ds=(F&&F.days||[]).slice(-5);
+    if(!ds.length){elF.innerHTML='<div class="mut">主线脉络数据不可用</div>';}
+    else{
+      let h='<div style="display:flex;gap:6px;align-items:stretch;">';
+      ds.forEach(function(r){
+        const c=STC[r.state]||GY, chg=(r.zt_chg==null?'-':(r.zt_chg*100).toFixed(0)+'%');
+        const brk=r.break&&r.break.name?('断板 '+r.break.name):'';
+        const ld=r.leader&&r.leader.name?('龙头 '+r.leader.name+r.leader.lbc+'板'):'';
+        h+='<div style="flex:1;min-width:0;">'
+          +'<div style="background:'+c+';color:#fff;border-radius:8px;padding:8px 6px;text-align:center;font-size:12px;line-height:1.4;">'
+          +'<div style="opacity:.85;font-size:11px;">'+r.dt.slice(5)+'</div>'
+          +'<b>'+r.sector+'</b><div style="font-size:11px;">'+r.sector_zt+'家·首板'+r.sector_first+'</div></div>'
+          +'<div style="border:1px solid '+c+';border-radius:8px;padding:6px;text-align:center;font-size:12px;color:'+c+';margin-top:6px;">'
+          +'<b>'+r.state+'</b><div style="color:'+GY+';font-size:11px;">涨停'+r.total_zt+' 环比'+chg+'</div></div>'
+          +'<div style="background:#2a2f3a;color:#e8eaee;border-radius:8px;padding:6px;text-align:center;font-size:11px;line-height:1.5;margin-top:6px;">'
+          +(brk||ld?(brk+'<br>'+ld):'—')+'</div></div>';
+      });
+      h+='</div><div class="mut" style="margin-top:6px;">口径: 主线=当日涨停家数最多的行业(东财hybk) · 退潮=涨停环比≤-35%或跌停≥涨停 · 断板=前日空间龙跃出涨停池 · 空间龙头=主线板块内连板最高</div>';
+      elF.innerHTML=h;
+    }
+  }
+  if(elV){
+    if(!V||!V.strategies||!V.strategies.length){elV.innerHTML='<div class="mut">大盘研判数据不可用</div>';}
+    else{
+      const cn={'bull':'看多','neutral':'中性','bear':'看空'};
+      const C=V.consensus||{};
+      let h='<div style="display:flex;gap:6px;margin-bottom:8px;">';
+      ['1','3','5'].forEach(function(k){
+        const c=C[k]||{}, col=RED[c.direction]||GY;
+        h+='<div style="flex:1;border:1px solid #e6e8ec;border-radius:8px;padding:6px;text-align:center;">'
+          +'<div style="font-size:11px;color:'+GY+';">未来'+k+'日</div>'
+          +'<div style="font-size:15px;font-weight:700;color:'+col+';">'+(cn[c.direction]||'-')+'</div>'
+          +'<div style="font-size:11px;color:'+GY+';">强度'+(c.score>=0?'+':'')+c.score+' · 一致度'+Math.round((c.agreement||0)*100)+'%</div></div>';
+      });
+      h+='</div><table style="width:100%;border-collapse:collapse;font-size:12px;">';
+      h+='<tr style="background:#3f4a5a;color:#fff;"><th style="padding:6px;text-align:left;">策略</th>'
+        +'<th>1日</th><th>3日</th><th>5日</th><th style="text-align:left;">主要依据</th></tr>';
+      V.strategies.forEach(function(s){
+        const d=s.directions||{};
+        h+='<tr style="border-bottom:1px solid #eef0f3;"><td style="padding:5px 6px;">'+s.name+'</td>';
+        ['1','3','5'].forEach(function(k){
+          h+='<td style="text-align:center;color:'+(RED[d[k]]||GY)+';">'+(cn[d[k]]||'-')+'</td>';
+        });
+        h+='<td style="padding:5px 6px;color:#5b6270;">'+(s.reason||'').slice(0,52)+'</td></tr>';
+      });
+      h+='</table>';
+      if(V.levels&&V.levels.support_20d){
+        h+='<div class="mut" style="margin-top:6px;">关键价位: 收盘'+V.levels.close.toFixed(0)
+          +' · 20日支撑'+V.levels.support_20d.toFixed(0)+' · 20日压力'+V.levels.resistance_20d.toFixed(0)
+          +' · ATR14 '+(V.levels.atr14||0).toFixed(1)+'</div>';
+      }
+      if(V.situation){h+='<div class="mut" style="margin-top:4px;">'+V.situation+'</div>';}
+      elV.innerHTML=h;
+    }
+  }
+})();
 
 // ---------- 市场环境(信息层: 大盘均线+持仓板块, 仅辅助人工决策不参与自动买卖) ----------
 (function(){const M=Q.menv,el=document.getElementById('menv');

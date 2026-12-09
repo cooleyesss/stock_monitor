@@ -346,8 +346,14 @@ def lunch_shift(plan, atr, am_bars, lot):
 def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
             stall_n=2, stall_dev=0.012, support_dev=0.015, edge=0.006,
             inside_block=False, ml=None, lunch_en=False, atr=None,
-            spike_cfg=None):
+            spike_cfg=None, rules=None, hist=None):
     """返回当日正T腿(隔日出场, 由外层跨日处理)
+    rules(2026-12-08 隔离实验开关, None=现行v3, 各键缺省关闭时与现行逐笔一致):
+      flat_mode="off" 取消平开弃做(反T+正T都放开) / "pt_only" 平开日只放开反T
+      strong_block=True 强势股禁反T(近3日涨幅>20%或连续2日涨停, hist=截至昨日的日K)
+      up_stop=k 反T腿上行止损(现价≥卖价+k×网格间距即买回, 之后当日不再开反T)
+      no_limit_sell=True 急拉近涨停不卖(距涨停<0.5%)
+      spike_half=True 急拉高抛分批(当日首笔急拉只卖半量)
     chip_en=True时镜像实盘ttrade_v3筹码密集区+滞涨三接入点:
       ①上沿/滞涨开反T ②下沿支撑放宽正T ③密集区内部不开新腿(inside_block可关)
     ml=SVM周频方向闸门(2026-11-13): {"pred": 1涨/0跌/None,
@@ -365,6 +371,17 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
     weak = yd_close < ma20                       # 前一日收MA20下=弱势股
     one_way_dn = gap <= -0.02 or (weak and gap <= 0)     # 单边下跌日: 禁正T
     flat = abs(gap) < GAP_FLAT                   # 平开日: 不开新腿(研究: 平开放弃)
+    rules = rules or {}
+    if rules.get("flat_mode") == "off":
+        flat = False
+    strong = False
+    if rules.get("strong_block") and hist and len(hist) >= 4:
+        cl = [x["close"] for x in hist]           # 截至昨日收盘
+        lim = 0.195 if acct.code[:2] in ("30", "68") else 0.095   # 涨停判定线
+        strong = (cl[-1] / cl[-4] - 1 > 0.20
+                  or (cl[-1] / cl[-2] - 1 >= lim and cl[-2] / cl[-3] - 1 >= lim))
+    stopped_up = False                            # 上行止损已触发: 当日不再开反T
+    n_spike_sold = 0                              # 当日急拉卖出笔数(分批用)
     sprd = max(plan["sprd"] * 0.75, yd_close * 0.012)    # 网格间距≥1.2%
     z_hi = zone["hi"] if (chip_en and zone) else None
     z_lo = zone["lo"] if (chip_en and zone) else None
@@ -432,7 +449,12 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
         spike = bool(spike_cfg and spike_peak > 0 and not late
                      and (spike_peak - px) / spike_peak
                      >= _sp.get("back", 1.5) / 100.0)   # 回落确认
-        if (not late and (not flat or spike) and n_sell < 2 and acct.yd >= 100
+        near_limit = bool(rules.get("no_limit_sell") and yd_close
+                          and px >= yd_close * (1 + (0.195 if acct.code[:2] in ("30", "68")
+                                                     else 0.095) - 0.005))
+        if (not late and (not flat or spike or rules.get("flat_mode")) and n_sell < 2
+                and acct.yd >= 100 and not strong and not stopped_up
+                and not (near_limit and spike)
                 and not (chip_en and inside_block and inside)
                 and (not (ml and ml.get("block_sell")
                           and ml.get("pred") == 1) or spike)):
@@ -447,15 +469,28 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
                     hot = bool(upper or dev >= stall_dev)
             if hot:
                 price = px if spike else max(plan["hi1"], px)  # 急拉按触发价卖(保守)
-                q = acct.sell(b["dt"], min(pm_lot or lot_of(acct.shares),
-                                           acct.yd), price, "新反T卖")
+                sqty = min(pm_lot or lot_of(acct.shares), acct.yd)
+                if spike and rules.get("spike_half") and n_spike_sold == 0 \
+                        and sqty >= 200:
+                    sqty = std_lot(sqty // 2)       # 分批: 首笔急拉只卖半量
+                q = acct.sell(b["dt"], sqty, price, "新反T卖")
                 if q:
                     n_sell += 1
+                    if spike:
+                        n_spike_sold += 1
                     spike_peak = 0.0               # 卖出后重置峰顶(新急拉周期可再触发)
                     if t <= "11:30":
                         am_sq += q
                     sold.append({"price": price, "qty": q,
                                  "fills": [False] * 3})
+        # ①b上行止损(实验): 现价≥卖价+k×间距 -> 剩余腿现价买回(不受ML回补闸限制)
+        if rules.get("up_stop") and not stopped_up:
+            for leg in sold:
+                if leg["qty"] > 0 and px >= leg["price"] + rules["up_stop"] * sprd:
+                    if acct.buy(b["dt"], leg["qty"], px, "新上行止损"):
+                        leg["qty"] = 0
+                        stopped_up = True
+                        spike_peak = 0.0
         # ②网格回补(核心动作): 未回补卖出腿分3档接回
         #   ML闸门: 预测跌(0)且block_buy="all" -> 回补也暂停(腿交由收盘兜底闭合)
         if not (ml and ml.get("pred") == 0 and ml.get("block_buy") == "all"):
@@ -536,8 +571,9 @@ def load_data(codes, m5_lmt=2400):
 
 def run_backtest(codes, shares_map, cash0=57010.07, m5_lmt=2400,
                  chip_cfg=None, data=None, run_old_too=True, ml_cfg=None,
-                 lunch_en=False, spike_cfg=None):
-    """chip_cfg: {pct, days, float_mult, stall_n, stall_dev, support_dev,
+                 lunch_en=False, spike_cfg=None, rules=None):
+    """rules: 实验规则开关(见run_new; None=现行)
+    chip_cfg: {pct, days, float_mult, stall_n, stall_dev, support_dev,
     edge, inside_block}; None=当前v3基线(不启用筹码/滞涨)
     ml_cfg(2026-11-13): {block_buy: None/"pt"/"all", block_sell: bool};
     None=不启用SVM方向闸门
@@ -626,7 +662,7 @@ def run_backtest(codes, shares_map, cash0=57010.07, m5_lmt=2400,
                               edge=chip_cfg["edge"] if chip_cfg else 0.006,
                               inside_block=chip_cfg["inside_block"] if chip_cfg else False,
                               atr=base["atr"], lunch_en=lunch_en,
-                              spike_cfg=spike_d,
+                              spike_cfg=spike_d, rules=rules, hist=base["past"],
                               ml=({"pred": (ml_week_pred(c, d)
                                             if ml_cfg.get("mode") == "guide"
                                             else ml_pred(c, d)), **ml_cfg}
@@ -847,6 +883,113 @@ def sweep_spike(codes, shares_map, cash0=57010.07, m5_lmt=2400, grid=True):
     print(f"最优组净盈亏差: {best:+,.2f} ({verdict})")
 
 
+# ---------------- 近N日逐日回放: 做T自动反省(2026-12-08) ----------------
+REVIEW_SPIKE_PCT = 6.0      # "急拉"门槛(%): 盘中最高价较昨收涨幅
+
+
+def day_stats(bars, prev_close):
+    """单股单日统计(任意周期bar): 竞价gap/最高涨幅/见顶时间/最低/收盘/峰顶回落"""
+    if not bars or not prev_close:
+        return None
+    hi_b = max(bars, key=lambda b: b["high"])
+    hi, cl = hi_b["high"], bars[-1]["close"]
+    return {"gap": bars[0]["open"] / prev_close - 1,
+            "hi": hi / prev_close - 1, "hi_t": hhmm(hi_b),
+            "lo": min(b["low"] for b in bars) / prev_close - 1,
+            "close": cl / prev_close - 1, "fade": cl / hi - 1}
+
+
+def _traded_days():
+    """成交流水(只读) -> (有成交的{(日, 代码)}, 有卖出的{(日, 代码)})"""
+    import csv
+    traded, sold = set(), set()
+    try:
+        with open(config.TRADES_CSV, encoding="utf-8-sig") as f:
+            for r in csv.DictReader(f):
+                k = (r.get("日期"), r.get("代码"))
+                traded.add(k)
+                if "卖出" in (r.get("方向") or "") or "清仓" in (r.get("方向") or ""):
+                    sold.add(k)
+    except OSError:
+        pass
+    return traded, sold
+
+
+def _plan_pool():
+    """票池{代码: 名称}: 读内部t_plan.csv(只读); 文件缺失返回空"""
+    import csv
+    try:
+        with open(config.T_PLAN_CSV, encoding="utf-8-sig") as f:
+            return {r["代码"]: r["名称"] for r in csv.DictReader(f) if r.get("代码")}
+    except OSError:
+        return {}
+
+
+def review_recent(codes=None, days=5):
+    """近N个交易日逐日回放(只读, 不碰实盘状态), 每个股票日标记:
+      spike_unsold 急拉未卖: 盘中最高价≥昨收+REVIEW_SPIKE_PCT% 且当日无卖出
+      flat_idle    平开弃做: |竞价gap|<V3_GAP_FLAT 且当日无任何成交
+    返回 (交易日列表, {(日, 代码): {"name", **day_stats, "kinds": [...]}}, 票池)"""
+    pool = _plan_pool()
+    codes = codes or [c for c in pool if len(c) == 6 and c.isdigit()]
+    traded, sold = _traded_days()
+    rows, all_days = {}, set()
+    for c in codes:
+        try:
+            m5 = quotes.fetch_kline_bars(c, 5, 48 * days + 60) or []
+        except Exception as e:
+            print(f"[反省回放] {c} 5分钟K获取失败:", e)
+            continue
+        cnt = defaultdict(int)
+        for b in m5:
+            cnt[b["dt"][:10]] += 1
+        ds = sorted(d for d, n in cnt.items() if n >= 20)[-days:]   # 只取完整交易日
+        for d in ds:
+            base = daily_base(c, d)
+            s = day_stats([b for b in m5 if b["dt"][:10] == d],
+                          base["prev_close"] if base else None)
+            if not s:
+                continue
+            kinds = []
+            if s["hi"] >= REVIEW_SPIKE_PCT / 100 and (d, c) not in sold:
+                kinds.append("spike_unsold")
+            if abs(s["gap"]) < config.V3_GAP_FLAT and (d, c) not in traded:
+                kinds.append("flat_idle")
+            if kinds:
+                s.update(kinds=kinds, name=pool.get(c, c))
+                rows[(d, c)] = s
+        all_days.update(ds)
+    return sorted(all_days), rows, pool
+
+
+def review_report(days=5, codes=None):
+    """近N日逐日回放文本报告: 急拉未卖出清单 + 平开弃做股票当日涨跌"""
+    ds, rows, _pool = review_recent(codes, days)
+    if not ds:
+        print("反省回放: 无完整交易日数据")
+        return
+    print(f"── 近{len(ds)}个交易日逐日回放({ds[0]}~{ds[-1]}) ──")
+    n_su = n_fl = n_up = 0
+    for d in ds:
+        su = [r for (dd, _c), r in rows.items() if dd == d and "spike_unsold" in r["kinds"]]
+        fl = [r for (dd, _c), r in rows.items() if dd == d and "flat_idle" in r["kinds"]]
+        up = sum(1 for r in fl if r["close"] > 0)
+        n_su += len(su)
+        n_fl += len(fl)
+        n_up += up
+        print(f"{d}: 急拉≥{REVIEW_SPIKE_PCT:.0f}%未卖出{len(su)}只 | "
+              f"平开弃做{len(fl)}只(收盘上涨{up}只)")
+        for r in su:
+            print(f"    急拉未卖 {r['name']}: 最高{r['hi'] * 100:+.2f}%({r['hi_t']}) "
+                  f"收盘{r['close'] * 100:+.2f}% 峰顶→收盘{r['fade'] * 100:+.2f}%")
+        for r in fl:
+            print(f"    平开弃做 {r['name']}: gap{r['gap'] * 100:+.2f}% "
+                  f"最高{r['hi'] * 100:+.2f}% 最低{r['lo'] * 100:+.2f}% "
+                  f"收盘{r['close'] * 100:+.2f}%")
+    print(f"合计: 急拉未卖出{n_su}个股票日 | 平开弃做{n_fl}个股票日, "
+          f"其中收盘上涨{n_up}个")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--codes", default="603169,600557,300207,600480,300455,"
@@ -870,13 +1013,19 @@ if __name__ == "__main__":
                     help="盘中急拉高抛对比(基线vs 三通道默认7/3.0/2.5/4根)")
     ap.add_argument("--spike-sweep", action="store_true", dest="spike_sweep",
                     help="急拉高抛三通道敏感性扫参(pct×dev×脉冲, 输出TOP榜单)")
+    ap.add_argument("--review", action="store_true",
+                    help="近N日逐日回放(急拉未卖出/平开弃做清单, 只读)")
+    ap.add_argument("--days", type=int, default=5, help="--review 回放的交易日数")
     args = ap.parse_args()
     codes = args.codes.split(",")
     shares_map = {c: 1000 for c in codes}
     if args.shares:
         shares_map = {kv.split(":")[0]: int(kv.split(":")[1])
                       for kv in args.shares.split(",")}
-    if args.sweep:
+    if args.review:
+        review_report(days=args.days,
+                      codes=args.codes.split(",") if "--codes" in sys.argv else None)
+    elif args.sweep:
         sweep(codes, shares_map, m5_lmt=args.m5)
     elif args.ml_sweep:
         sweep_ml(codes, shares_map, m5_lmt=args.m5)

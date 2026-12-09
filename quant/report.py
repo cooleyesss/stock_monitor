@@ -732,6 +732,124 @@ def _mkt_env_section(env):
     return s
 
 
+def _mkt_view_section(view):
+    """大盘研判(信息层 · 不参与自动决策): 九策略会诊 + 1/3/5日综合方向 + 三情景
+    数据来自 common.mkt_view.view(asof); 概率模型(批3)未上线前只给方向与强度, 不给概率"""
+    s = notify.sec("大盘研判 (信息层 · 不参与自动决策)")
+    cons = view.get("consensus") or {}
+    if cons:
+        cn = {"bull": "看多", "neutral": "中性", "bear": "看空"}
+        rows = []
+        for h in ("1", "3", "5"):
+            c = cons.get(h) or {}
+            d = c.get("direction", "neutral")
+            col = {"bull": config.C_RED, "bear": config.C_GREEN}.get(d, config.C_GRAY)
+            rows.append([f"未来{h}日",
+                         notify.colored(cn.get(d, d), col),
+                         f"{c.get('score', 0):+.2f}",
+                         f"{(c.get('agreement') or 0) * 100:.0f}%",
+                         {"high": "高", "mid": "中", "low": "低"}.get(
+                             c.get("confidence"), "-")])
+        s += notify.table(["周期", "方向", "强度", "策略一致度", "置信度"], rows)
+    votes = view.get("strategies") or []
+    if votes:
+        cn = {"bull": "看多", "neutral": "中性", "bear": "看空"}
+        rows = []
+        for v in votes:
+            ds = v.get("directions") or {}
+            cells = []
+            for h in ("1", "3", "5"):
+                d = ds.get(h, "neutral")
+                cells.append(notify.colored(
+                    cn.get(d, d),
+                    {"bull": config.C_RED, "bear": config.C_GREEN}.get(d, config.C_GRAY)))
+            reason = str(v.get("reason") or "")
+            rows.append([v.get("name", "-")] + cells + [reason[:46]])
+        s += notify.table(["策略", "1日", "3日", "5日", "主要依据"], rows)
+    lv = view.get("levels") or {}
+    if lv.get("support_20d") and lv.get("resistance_20d"):
+        rng = lv.get("expected_range") or [None, None]
+        s += notify.colored(
+            f"关键价位: 收盘{lv.get('close', 0):.0f} · 20日支撑{lv['support_20d']:.0f} · "
+            f"20日压力{lv['resistance_20d']:.0f} · ATR14={(lv.get('atr14') or 0):.1f} · "
+            f"预期波动{rng[0]:.0f}~{rng[1]:.0f}" if rng[0] else
+            f"关键价位: 收盘{lv.get('close', 0):.0f} · 支撑{lv['support_20d']:.0f} · "
+            f"压力{lv['resistance_20d']:.0f}", config.C_GRAY)
+    scen = (view.get("scenario") or {}).get("scenarios") or []
+    for sc in scen:
+        col = {"bull": config.C_RED, "bear": config.C_GREEN}.get(
+            sc.get("direction"), config.C_GRAY)
+        s += (f"<div style='border-left:3px solid {col};padding:4px 8px;margin:4px 0;"
+              f"background:#fafbfc;'>"
+              f"<b style='color:{col}'>{sc.get('label')}</b> "
+              f"<span style='color:#2a2f3a;'>{sc.get('view', '')}</span>"
+              f"<div style='color:#8a909a;font-size:12px;'>触发: {sc.get('trigger', '')}</div>"
+              f"</div>")
+    if view.get("invalidation"):
+        s += notify.colored("失效条件: " + " / ".join(view["invalidation"]), config.C_GRAY)
+    if view.get("notes"):
+        s += notify.colored("备注: " + "; ".join(str(x) for x in view["notes"]), config.C_GRAY)
+    s += notify.colored(
+        f"数据截至 {view.get('asof', '-')} (来源: common.mkt_view 九策略会诊, 仅展示不参与决策)",
+        config.C_GRAY)
+    return s
+
+
+def _mlflow_section(res):
+    """主线演变脉络(信息层): 参考用户提供的时间轴卡片 —— 上排主线板块(家数·首板)、
+    中排情绪状态(退潮/逆势/扩张 + 涨停环比)、下排断板与空间龙头
+    口径: 主线=当日涨停家数最多的行业(东财hybk); 只做事实统计, 不做判断"""
+    days = (res or {}).get("days") or []
+    if not days:
+        return ""
+    ds = days[-5:]
+    cn_state = {"退潮": config.C_GREEN, "逆势": config.C_RED,
+                "扩张": config.C_RED, "常态": config.C_GRAY}
+    cells_top, cells_mid, cells_bot = "", "", ""
+    w = 100.0 / len(ds)
+    for r in ds:
+        col = cn_state.get(r.get("state"), config.C_GRAY)
+        chg = r.get("zt_chg")
+        chg_txt = f"{chg * 100:+.0f}%" if isinstance(chg, (int, float)) else "-"
+        brk = r.get("break") or {}
+        ld = r.get("leader") or {}
+        sub = []
+        if brk.get("name"):
+            sub.append(f"断板 {brk['name']}")
+        if ld.get("name"):
+            sub.append(f"龙头 {ld['name']}{ld.get('lbc')}板")
+        cells_top += (
+            f"<td style='width:{w:.1f}%;padding:3px;vertical-align:top;'>"
+            f"<div style='background:{col};color:#fff;border-radius:8px;padding:6px 4px;"
+            f"text-align:center;font-size:12px;line-height:1.35;'>"
+            f"<div style='opacity:.85;font-size:11px;'>{r['dt'][5:]}</div>"
+            f"<b>{r.get('sector') or '-'}</b>"
+            f"<div style='font-size:11px;'>{r.get('sector_zt', 0)}家·首板"
+            f"{r.get('sector_first', 0)}</div></div></td>")
+        cells_mid += (
+            f"<td style='padding:3px;vertical-align:top;'>"
+            f"<div style='background:#ffffff;border:1px solid {col};border-radius:8px;"
+            f"padding:5px 4px;text-align:center;font-size:12px;color:{col};'>"
+            f"<b>{r.get('state')}</b><div style='color:#5b6270;font-size:11px;'>"
+            f"涨停{r.get('total_zt', '-')} 环比{chg_txt}</div></div></td>")
+        cells_bot += (
+            f"<td style='padding:3px;vertical-align:top;'>"
+            f"<div style='background:#2a2f3a;color:#e8eaee;border-radius:8px;"
+            f"padding:5px 4px;text-align:center;font-size:11px;line-height:1.4;'>"
+            f"{'<br>'.join(sub) if sub else '—'}</div></td>")
+    s = notify.sec("主线演变脉络 (信息层 · 当日涨停分布事实统计)")
+    s += (f"<table style='width:100%;border-collapse:separate;border-spacing:0;"
+          f"table-layout:fixed;'><tr>{cells_top}</tr><tr>{cells_mid}</tr>"
+          f"<tr>{cells_bot}</tr></table>")
+    last = ds[-1]
+    s += notify.colored(
+        f"口径: 主线=当日涨停家数最多的行业(东财hybk) · 退潮=涨停环比≤-35%或跌停≥涨停 · "
+        f"逆势=缩量且涨停扩张 · 断板=前日空间龙跃出涨停池 · 空间龙头=主线板块内连板最高 | "
+        f"今日全市场涨停{last.get('total_zt', '-')} 跌停{last.get('total_dt', '-')}",
+        config.C_GRAY)
+    return s
+
+
 def _prev_equity(state, rep_date):
     """上一交易日权益(总资产, 供日报昨日环比): 权益曲线自新向旧取第一条非当日
     记录; 当日已记录(日内二次运行)则跳过当日取前一条; 无记录返回None"""
@@ -901,13 +1019,14 @@ def _trade_cards(state, fills, rep_date):
 
 
 def build_report(state, fills, last_closes, rep_date, sel=None, stale=None, plans=None,
-                obs=None, cal=None, menv=None, theme=None):
+                obs=None, cal=None, menv=None, theme=None, mview=None, mflow=None):
     """复盘日报HTML: 账户概况(含昨日环比与空仓资金理由) + 持仓明细(含明日信号)
     + 本次成交 + 日后操作计划 + 智能选股
     stale: 本次未取到日K的持仓代码(估值回退到最近一次收盘价, 需显式标注)
     plans: _build_plans生成的日后操作计划行
     obs: _daily_pool_scan返回的(快照, 择优模拟, 连板行情, 原始扫描), 候选观察池展示节
     menv: _mkt_env返回的市场环境快照(信息层展示节)
+    mview: common.mkt_view.view返回的大盘研判快照(信息层, 与市场环境并列展示)
     theme: common/theme.refresh返回的主线判定(THEME_EN时传入, 展示"市场主线"节)"""
     px = lambda a, c: (last_closes.get(c) if last_closes.get(c) is not None
                        else (a.get("px") or 0))
@@ -990,6 +1109,10 @@ def build_report(state, fills, last_closes, rep_date, sel=None, stale=None, plan
         body += _pool_section(obs, state, cal, rep_date, menv=menv)
     if menv is not None:
         body += _mkt_env_section(menv)
+    if mflow is not None:
+        body += _mlflow_section(mflow)
+    if mview is not None:
+        body += _mkt_view_section(mview)
     body += (notify.sec("口径")
              + notify.colored(
                  ((config.PICK_V5_EN and config.PICK_V5_SCORE_EN)

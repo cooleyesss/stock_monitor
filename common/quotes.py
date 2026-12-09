@@ -32,50 +32,63 @@ def secid(code):
 
 def fetch_quotes(codes):
     """批量拉取实时行情(价格/涨跌幅/量比/行情时间戳)
-    返回 {code: {name,price,pct,vr,ts}}"""
+    返回 {code: {name,price,pct,vr,ts}}
+    降级链: 东财push2 ulist -> 新浪hq.sinajs.cn批量; 东财多节点轮询 + 熔断"""
     if not codes:
         return {}
-    params = {
-        "secids": ",".join(secid(c) for c in codes),
-        "fields": "f2,f3,f10,f12,f14,f124",
-        "fltt": 2,
-    }
-    last_err = None
-    for host in config.QUOTE_HOSTS:
-        try:
-            r = requests.get(host + "/api/qt/ulist.np/get", params=params,
-                             timeout=10, headers={"User-Agent": "Mozilla/5.0"})
-            r.raise_for_status()
-            diff = (r.json().get("data") or {}).get("diff") or []
-            if isinstance(diff, dict):
-                diff = list(diff.values())
-            quotes = {}
-            for d in diff:
-                p = d.get("f2")
-                if not isinstance(p, (int, float)):   # 停牌/无数据
-                    continue
-                vr = d.get("f10")
-                quotes[str(d.get("f12"))] = {
-                    "name": d.get("f14", ""),
-                    "price": float(p),
-                    "pct": d.get("f3") if isinstance(d.get("f3"), (int, float)) else 0,
-                    "vr": float(vr) if isinstance(vr, (int, float)) else None,
-                    "ts": d.get("f124"),
-                }
-            return quotes
-        except Exception as e:
-            last_err = e
-            time.sleep(1)
-            continue
-    # 东财全部节点失败 -> 新浪批量兜底(2026-11-19)
+    # ===== 东财 push2 =====
+    if time.time() >= _QUOTE_STATE[1]:
+        params = {
+            "secids": ",".join(secid(c) for c in codes),
+            "fields": "f2,f3,f10,f12,f14,f124",
+            "fltt": 2,
+        }
+        last_err = None
+        for host in config.QUOTE_HOSTS:
+            try:
+                r = requests.get(host + "/api/qt/ulist.np/get", params=params,
+                                 timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+                r.raise_for_status()
+                diff = (r.json().get("data") or {}).get("diff") or []
+                if isinstance(diff, dict):
+                    diff = list(diff.values())
+                quotes = {}
+                for d in diff:
+                    p = d.get("f2")
+                    if not isinstance(p, (int, float)):   # 停牌/无数据
+                        continue
+                    vr = d.get("f10")
+                    quotes[str(d.get("f12"))] = {
+                        "name": d.get("f14", ""),
+                        "price": float(p),
+                        "pct": d.get("f3") if isinstance(d.get("f3"), (int, float)) else 0,
+                        "vr": float(vr) if isinstance(vr, (int, float)) else None,
+                        "ts": d.get("f124"),
+                    }
+                if quotes:
+                    _QUOTE_STATE[0] = 0
+                    _mark_success()
+                    return quotes
+            except Exception as e:
+                last_err = e
+                time.sleep(1)
+                continue
+        _QUOTE_STATE[0] += 1
+        if _QUOTE_STATE[0] >= config.EM_FAIL_BREAK:
+            _QUOTE_STATE[1] = time.time() + config.EM_DOWN_SEC
+            print(f"[行情] 东财实时连续失败{_QUOTE_STATE[0]}次, 熔断{config.EM_DOWN_SEC}秒改用新浪源")
+
+    # ===== 新浪 hq.sinajs.cn =====
     try:
         qs = _fetch_quotes_sina(codes)
         if qs:
-            print(f"[行情] 东财实时节点均失败, 新浪兜底{len(qs)}只")
+            _mark_success()
             return qs
     except Exception as e:
-        last_err = last_err or e
-    raise last_err if last_err else RuntimeError("所有行情节点均失败")
+        last_err = RuntimeError(f"新浪实时行情也失败: {e}")
+    # 全链失败: 先查3分钟硬窗
+    _check_global_failure_window()
+    raise last_err if 'last_err' in dir() and last_err else RuntimeError("所有行情节点均失败")
 
 
 def _fetch_quotes_sina(codes):
@@ -123,6 +136,18 @@ def fetch_kline_closes(code, klt=None, lmt=120):
 
 
 _EM_STATE = [0, 0.0]   # [东财K线连续失败次数, 熔断截止时间戳]
+_TX_STATE = [0, 0.0]   # [腾讯K线连续失败次数, 熔断截止时间戳]
+_SINA_STATE = [0, 0.0] # [新浪K线连续失败次数, 熔断截止时间戳]
+_BS_STATE = [0, 0.0]   # [baostock连续失败次数, 熔断截止时间戳]
+_QUOTE_STATE = [0, 0.0] # [东财实时行情连续失败次数, 熔断截止时间戳]
+_GLOBAL_LAST_OK = [time.time()]   # 上一次任意K线或行情源成功时间戳, 用于3分钟硬窗判定
+
+try:
+    import baostock as _bs_lib
+    _BS_AVAILABLE = True
+except ImportError:
+    _bs_lib = None
+    _BS_AVAILABLE = False
 
 
 def _fetch_kline_bars_em(code, klt, lmt, rounds=None, beg=None):
@@ -241,6 +266,96 @@ def _fetch_kline_bars_tx(code, klt, lmt):
 
 
 _SINA_KIND = {"101": 240, "1": 1, "5": 5, "15": 15, "30": 30, "60": 60}   # klt -> 新浪scale(分钟)
+_BS_KIND = {"101": "d", "1": "1", "5": "5", "15": "15", "30": "30", "60": "60"}   # klt -> baostock frequency
+
+
+def _bs_code(code):
+    """东财code -> baostock code: 999999 -> sh.000001; '1.xxxxxx' -> sh.xxxxxx; '0.xxxxxx' -> sz.xxxxxx
+    也兼容腾讯风格"sh600036" -> "sh.600036", 裸6位代码按首字母推断; 板块指数90.BKxxxx 返回None"""
+    if code == config.REGIME_INDEX_ALIAS:
+        return "sh.000001"
+    if code.startswith("90."):
+        return None
+    if "." in code and code.split(".", 1)[0] in ("sh", "sz", "bj", "SH", "SZ", "BJ"):
+        return code.lower()
+    if code[:2].lower() in ("sh", "sz", "bj") and len(code) == 8:
+        return code[:2].lower() + "." + code[2:]
+    if "." in code:
+        mkt, c = code.split(".", 1)
+    else:
+        mkt = "1" if code[0] in "56" else "0"
+        c = code
+    return ("sh" if mkt == "1" else "sz") + "." + c
+
+
+def _fetch_kline_bars_baostock(code, klt, lmt):
+    """baostock K线(第四级兜底: 东财/腾讯/新浪均故障时, 2026-12-08)
+    注意: baostock分钟K/日线均为收盘后完整数据, 无盘中形成bar; 指数/个股覆盖全, 板块指数90.BKxxxx 无对应
+    adjustflag='3' 前复权口径与东财fqt=1/腾讯qfq对齐; 返回格式同东财{dt,open,close,high,low,vol(手),amount(元)}"""
+    if not _BS_AVAILABLE:
+        raise RuntimeError("baostock未安装")
+    bc = _bs_code(code)
+    if bc is None:
+        raise RuntimeError("baostock不支持该标的(板块指数请走东财)")
+    freq = _BS_KIND.get(str(klt))
+    if freq is None:
+        raise RuntimeError(f"baostock不支持klt={klt}")
+    # login -> query -> logout, 每次独立会话(baostock服务端偶发断线, 重连代价可接受)
+    lg = _bs_lib.login()
+    try:
+        if lg.error_code != "0":
+            raise RuntimeError(f"baostock登录失败: {lg.error_msg}")
+        # 拉取窗口 = max(20天*48根=960, lmt), 日线只需要lmt
+        from datetime import datetime, timedelta
+        today = datetime.now()
+        back = 30 if freq == "d" else 10   # 日线30天, 分钟K10天窗口(覆盖lmt)
+        start = (today - timedelta(days=back)).strftime("%Y-%m-%d")
+        end = today.strftime("%Y-%m-%d")
+        # baostock: 日线 time 字段叫 date, 分钟K叫 time, 必须分别声明
+        time_col = "date" if freq == "d" else "time"
+        rs = _bs_lib.query_history_k_data_plus(
+            bc, f"{time_col},open,high,low,close,volume,amount",
+            start_date=start, end_date=end, frequency=freq,
+            adjustflag=config.BAOSTOCK_ADJUST,
+        )
+        rows = []
+        while rs.next():
+            rows.append(rs.get_row_data())
+        if not rows:
+            raise RuntimeError(f"baostock K线为空 err={rs.error_code} {rs.error_msg}")
+        bars = []
+        for r in rows[-lmt:]:
+            try:
+                ts, o, h, l, c, v, a = r[0], float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5]), float(r[6] or 0)
+            except (IndexError, ValueError):
+                continue
+            if freq == "d":                                    # 日线 YYYY-MM-DD
+                dt = ts
+            elif len(ts) >= 14:                                # 分钟K 20261204093500000
+                dt = f"{ts[:4]}-{ts[4:6]}-{ts[6:8]} {ts[8:10]}:{ts[10:12]}"
+            else:
+                dt = ts
+            bars.append({"dt": dt, "open": o, "close": c, "high": h, "low": l,
+                         "vol": v / 100.0, "amount": a})
+        if not bars:
+            raise RuntimeError("baostock K线解析为空")
+        return bars
+    finally:
+        try: _bs_lib.logout()
+        except Exception: pass
+
+
+def _check_global_failure_window():
+    """检查全局3分钟硬窗: 如果 _GLOBAL_LAST_OK[0] 距离现在 > GLOBAL_FAIL_WINDOW_SEC, 说明在这窗口内没有任何一次K线/行情成功过, 终止本次请求"""
+    if time.time() - _GLOBAL_LAST_OK[0] > config.GLOBAL_FAIL_WINDOW_SEC:
+        raise RuntimeError(
+            f"所有数据源 {config.GLOBAL_FAIL_WINDOW_SEC} 秒内均未成功返回, "
+            f"最近一次成功是 {time.strftime('%H:%M:%S', time.localtime(_GLOBAL_LAST_OK[0]))}, "
+            f"主动终止避免反复重试")
+
+
+def _mark_success():
+    _GLOBAL_LAST_OK[0] = time.time()
 
 
 def _fetch_kline_bars_sina(code, klt, lmt):
@@ -287,13 +402,19 @@ def _fetch_kline_bars_sina(code, klt, lmt):
 
 
 def _fetch_kline_raw(code, klt, lmt, beg=None):
-    """真实网络拉取(东财优先 -> 腾讯回退 -> 新浪兜底), 无缓存
-    beg: 仅日K增量使用(东财按区间取数); 腾讯/新浪不支持区间, 按lmt取最近N根"""
+    """真实网络拉取, 四级降级链 + 每级熔断 + 全局3分钟硬窗
+    链: 东财push2his -> 腾讯(fqkline日K / mkline分钟K) -> 新浪json_v2 -> baostock
+    每级独立熔断: EM/TX/SINA/BS 各自维护 fail_count + cut_off
+    全局窗口: 所有源在GLOBAL_FAIL_WINDOW_SEC秒内无任何一次成功 -> 抛错终止
+    注意: 板块指数90.BKxxxx 腾讯/新浪/baostock均无对应, 东财熔断时只能失败
+    beg: 仅日K增量使用(东财按区间取数); 腾讯/新浪/baostock不支持区间"""
+    # ===== 1. 东财 =====
     if time.time() >= _EM_STATE[1]:
         rounds = 1 if _EM_STATE[0] >= config.EM_FAIL_BREAK else config.KLINE_RETRY
         try:
             bars = _fetch_kline_bars_em(code, klt, lmt, rounds=rounds, beg=beg)
             _EM_STATE[0] = 0
+            _mark_success()
             return bars
         except Exception as e:
             _EM_STATE[0] += 1
@@ -302,11 +423,62 @@ def _fetch_kline_raw(code, klt, lmt, beg=None):
                 print(f"[行情] 东财K线连续失败{_EM_STATE[0]}次, 熔断{config.EM_DOWN_SEC}秒改用腾讯源")
             else:
                 print(f"[行情] 东财K线失败({e}), 改用腾讯源")
-    try:
-        return _fetch_kline_bars_tx(code, klt, lmt)
-    except Exception as e:
-        print(f"[行情] 腾讯K线失败({e}), 改用新浪源")
-        return _fetch_kline_bars_sina(code, klt, lmt)
+
+    # ===== 2. 腾讯 =====
+    txc = _tx_code(code)
+    if txc is None:
+        print(f"[行情] 腾讯源不支持该标的, 跳过直接走新浪源")
+    elif time.time() < _TX_STATE[1]:
+        pass   # 腾讯熔断, 继续往下走新浪
+    else:
+        try:
+            bars = _fetch_kline_bars_tx(code, klt, lmt)
+            _TX_STATE[0] = 0
+            _mark_success()
+            return bars
+        except Exception as e:
+            _TX_STATE[0] += 1
+            if _TX_STATE[0] >= config.TX_FAIL_BREAK:
+                _TX_STATE[1] = time.time() + config.TX_DOWN_SEC
+                print(f"[行情] 腾讯K线失败({e}), 熔断{config.TX_DOWN_SEC}秒直接走新浪源")
+            else:
+                print(f"[行情] 腾讯K线失败({e}), 改用新浪源")
+
+    # ===== 3. 新浪 =====
+    if time.time() < _SINA_STATE[1]:
+        print(f"[行情] 新浪K线熔断中, 直接走baostock源")
+    else:
+        try:
+            bars = _fetch_kline_bars_sina(code, klt, lmt)
+            _SINA_STATE[0] = 0
+            _mark_success()
+            return bars
+        except Exception as e:
+            _SINA_STATE[0] += 1
+            if _SINA_STATE[0] >= config.SINA_FAIL_BREAK:
+                _SINA_STATE[1] = time.time() + config.SINA_DOWN_SEC
+                print(f"[行情] 新浪K线失败({e}), 熔断{config.SINA_DOWN_SEC}秒改用baostock源")
+            else:
+                print(f"[行情] 新浪K线失败({e}), 改用baostock源")
+
+    # ===== 4. baostock =====
+    if time.time() < _BS_STATE[1]:
+        print(f"[行情] baostock熔断中")
+    else:
+        try:
+            bars = _fetch_kline_bars_baostock(code, klt, lmt)
+            _BS_STATE[0] = 0
+            _mark_success()
+            return bars
+        except Exception as e:
+            _BS_STATE[0] += 1
+            if _BS_STATE[0] >= config.BS_FAIL_BREAK:
+                _BS_STATE[1] = time.time() + config.BS_DOWN_SEC
+            print(f"[行情] baostock K线失败({e})")
+
+    # ===== 全链失败: 先检查全局硬窗, 超时则终止; 否则抛普通异常让调用方处理 =====
+    _check_global_failure_window()
+    raise RuntimeError(f"所有K线数据源均已失败, code={code} klt={klt}")
 
 
 def fetch_kline_bars(code, klt=None, lmt=None):

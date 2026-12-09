@@ -34,6 +34,7 @@ except Exception:
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ttrade import config_ttrade as config
+from common import mkt_judge
 from common import notify
 from common import quotes
 from common import textparse
@@ -49,6 +50,7 @@ EOD_RUN = "--eod" in sys.argv
 RESET = "--reset" in sys.argv
 MANUAL_SELL = "--manual-sell" in sys.argv
 BACKTEST = "--backtest" in sys.argv
+_MKT = {"date": None, "j": None}       # 大盘大方向当日缓存(见 _mkt_today)
 
 if DRY_RUN:
     notify.DRY = True
@@ -106,16 +108,38 @@ def collect_codes(state, tplan):
     return {c for c in codes if len(c) == 6 and c.isdigit()}
 
 
+def _mkt_today(now):
+    """大盘大方向(每日一次, 进程内缓存): 做T策略/盘前计划/盘中统一读取
+    数据不足返回 None(各调用方降级为无方向指导, 不编造)"""
+    td = now.strftime("%Y-%m-%d")
+    if _MKT["date"] != td:
+        try:
+            _MKT["j"] = mkt_judge.judge()
+            print("[大盘大方向] " + (mkt_judge.brief(_MKT["j"]) if _MKT["j"]
+                                   else "数据不足(无研判缓存), 今日不做方向约束"))
+        except Exception as e:
+            _MKT["j"] = None
+            print("[大盘大方向] 研判失败(不阻断主流程):", e)
+        _MKT["date"] = td
+    return _MKT["j"]
+
+
 def _regime_of_today(now):
-    """大盘门控(每轮算一次全股共享): 上证行情+分时VWAP+日K多日形态; 失败按中性不拦截"""
+    """大盘门控(每轮算一次全股共享): 上证行情+分时VWAP+日K多日形态; 失败按中性不拦截
+    另附大盘大方向(common.mkt_judge, 每日一次缓存): regime["mkt"], 供策略/日志读取"""
+    j = _mkt_today(now)
     try:
         iq = quotes.get_index_quote()
         ib = quotes.get_bars_1m(config.REGIME_INDEX_ALIAS)
         dk = quotes.fetch_kline_bars(config.REGIME_INDEX_ALIAS, 101, 30)  # 日K(klt=101, 缓存池)
-        return vote.regime_state(iq, vote.bars_of_day(ib, textparse.today_str(now)), dk)
+        r = vote.regime_state(iq, vote.bars_of_day(ib, textparse.today_str(now)), dk)
     except Exception as e:
         print("[大盘门控] 获取失败, 本轮按中性处理:", e)
-        return None
+        r = {"state": "neutral", "phase": "range", "reason": "大盘数据缺失, 不拦截"}
+    r["mkt"] = j
+    r["mkt_dir"] = (j or {}).get("direction")
+    r["mkt_guidance"] = (j or {}).get("guidance")
+    return r
 
 
 def run_cycle(state, now, dry=False):
@@ -144,8 +168,8 @@ def run_cycle(state, now, dry=False):
                              "set_at": now.strftime("%Y-%m-%d %H:%M")}
         print(f"[基准] 期初总资产设定为 {account.fmt_amt(state['baseline']['total_asset'])}")
         tstate.save_state(state, dry)
-    # 大盘门控(全股共享, 失败=neutral不拦截)
-    regime = _regime_of_today(now) if config.QUANT_ENABLED else None
+    # 大盘门控(全股共享, 失败=neutral不拦截); 大盘大方向预估不再绑定量化开关(2026-12-09)
+    regime = _regime_of_today(now)
     if regime and not dry:
         print(f"[大盘门控] {regime['reason']}")
     # 逐股信号检查(告警+AI+模拟盘一体)
