@@ -29,6 +29,88 @@ def _rebal_trig(state, rep_date, cal):
 
 
 
+def _ind_key(code):
+    """行业归一化键(2026-12-11 同行业上限用): 东财f100行业名去Ⅰ/Ⅱ/Ⅲ后缀,
+    如"银行Ⅱ"->"银行"; 取不到返回''(调用方按放行处理)"""
+    try:
+        ind = (quotes.fetch_stock_industry(code) or "").strip()
+    except Exception:
+        ind = ""
+    return "".join(ch for ch in ind if ch not in "ⅠⅡⅢ").strip()
+
+
+def _cap_by_industry(state, targets, rep_date, dry):
+    """同行业集中度上限(2026-12-11用户规则: 一个行业最多PICK_MAX_PER_IND只):
+    已持仓(含挂单/已分配资金)按行业计数, 本批targets超出则跳过不建仓;
+    存量已超配的不强制卖出(只拦新建仓); 行业名取不到时放行不阻断"""
+    cap = getattr(config, "PICK_MAX_PER_IND", 0)
+    if cap <= 0 or not targets:
+        return targets
+    used = {}
+    for c, a in state["accounts"].items():
+        if not (a.get("sh", 0) > 0 or a.get("pending") or a.get("cash", 0) > 0):
+            continue
+        k = _ind_key(c)
+        if k:
+            used[k] = used.get(k, 0) + 1
+    kept = []
+    for t in targets:
+        k = _ind_key(t["code"])
+        if k and used.get(k, 0) >= cap:
+            account.append_log(
+                f"{rep_date} 行业上限跳过 {t['name']}({t['code']}): "
+                f"{k}已在管{used[k]}只(上限{cap}), 本次不建仓", dry=dry)
+            continue
+        if k:
+            used[k] = used.get(k, 0) + 1
+        kept.append(t)
+    return kept
+
+
+def _mark_replace(state, rep_date, dry, best):
+    """方案B(2026-12-15用户规则): 仓位已满时, 候选池最强标的显著强于最弱横盘持仓 -> 标记让位
+    横盘 = 持有>=REPLACE_D日 且 期间最高涨幅<REPLACE_G; 分数取候选池score(不在池=-9)
+    返回被标记的code(无则None); 实际卖出由 exit_replace 规则在次日决策时执行"""
+    if not config.REPLACE_EN or not best:
+        return None
+    busy = [a for a in state["accounts"].values()
+            if a.get("sh", 0) > 0 or a.get("pending") or a.get("cash", 0) > 0]
+    if len(busy) < config.PICK_MAX_HOLD:
+        return None
+    worst = None
+    for c, a in state["accounts"].items():
+        if not (a.get("sh", 0) > 0 or a.get("pending") or a.get("cash", 0) > 0):
+            continue
+        if (a.get("hold_d") or 0) < config.REPLACE_D:
+            continue
+        ent = a.get("entry_px") or a.get("cost") or 0.0
+        if ent <= 0 or (a.get("hmax") or 0.0) / ent - 1 >= config.REPLACE_G:
+            continue
+        sc = ((state.get("cand_pool") or {}).get(c) or {}).get("score")
+        sc = -9.0 if sc is None else float(sc)
+        if worst is None or sc < worst[0]:
+            worst = (sc, c, a)
+    if worst is None:
+        return None
+    new_e = best[0]
+    new_sc = float(new_e.get("score") or 0.0)
+    if new_sc - worst[0] < config.REPLACE_GAP:
+        return None
+    sc_w, c_w, a_w = worst
+    ent = a_w.get("entry_px") or a_w.get("cost") or 1.0
+    hi = (a_w.get("hmax") or 0.0) / ent - 1
+    a_w["replace_out"] = {
+        "date": rep_date,
+        "reason": f"让位{new_e['name']}(分{new_sc:+.2f}vs{sc_w:+.2f}), "
+                  f"持有{a_w.get('hold_d', 0)}日最高{hi:+.1%}",
+    }
+    account.append_log(
+        f"{rep_date} 时间成本替换: {a_w.get('name')}({c_w}) 持有"
+        f"{a_w.get('hold_d', 0)}日最高{hi:+.1%}、多因子{sc_w:+.2f}, "
+        f"让位给 {new_e['name']}({new_e['code']}) 分{new_sc:+.2f}", dry=dry)
+    return c_w
+
+
 def _rebalance(state, rep_date, cal, dry, idx_bars=None, scan=None):
     """调仓日: ①清仓子账户现金归集入池 ②按全局选股规则补入新标的(次日开盘买入)
     触发条件(2026-10-30 弹性调仓): 常规到期due(每PICK_REBAL个交易日) / 持股低于
@@ -131,6 +213,8 @@ def _rebalance(state, rep_date, cal, dry, idx_bars=None, scan=None):
                               + (" | ⚠连板极端" if e.get("extreme") else ""))
                 targets.append({"code": e["code"], "name": e["name"], "src": "池选",
                                 "reason": reason, "close": e["close"]})
+            # 方案B: 满仓时让最弱横盘持仓让位(有更强候选才触发, 否则继续持有)
+            _mark_replace(state, rep_date, dry, best)
     else:
         for p in sel["picks"]:
             if len(targets) >= max_new:
@@ -142,6 +226,7 @@ def _rebalance(state, rep_date, cal, dry, idx_bars=None, scan=None):
                 continue
             targets.append({"code": p["code"], "name": p["name"], "src": "选股",
                             "reason": picker.brief_reason(p), "close": p["close"]})
+    targets = _cap_by_industry(state, targets, rep_date, dry)   # 同行业上限(只拦新建仓)
     if config.PICK_LIVE and targets:
         alloc = state.get("pool_cash", 0.0) / len(targets)
         for t in targets:

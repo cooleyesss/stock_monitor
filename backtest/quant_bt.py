@@ -87,15 +87,15 @@ def _drop_forming(bars):
     return bars
 
 
-def build_uni(pool):
-    """日K缓存池取数(180天) + 各序列按公共日期区间对齐(保证冰点维度可用)"""
+def build_uni(pool, lmt=120):
+    """日K缓存池取数(默认180天窗口, lmt可放大做长周期验证) + 各序列按公共日期区间对齐"""
     uni = {}
-    ib = _drop_forming(quotes.fetch_kline_bars(IDX, klt=101, lmt=120))
+    ib = _drop_forming(quotes.fetch_kline_bars(IDX, klt=101, lmt=lmt))
     if ib:
         uni[IDX] = {"name": "上证指数", "bars": ib}
     for p in pool:
         try:
-            b = _drop_forming(quotes.fetch_kline_bars(p["code"], klt=101, lmt=120))
+            b = _drop_forming(quotes.fetch_kline_bars(p["code"], klt=101, lmt=lmt))
         except Exception as e:
             print(f"[量化回测] {p['name']}({p['code']}) 日K获取失败: {e}")
             continue

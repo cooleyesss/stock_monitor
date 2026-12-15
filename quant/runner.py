@@ -26,6 +26,7 @@ import config_quant as config
 from common import notify, quotes
 from core import adaptive
 from quant import account
+from quant.strategies import intraday_watch as _iw
 
 _ACT_CN = {"SELL": "🔴 卖出", "BUY_TREND": "🟢 趋势买入",
            "BUY_SCALP": "🟢 超跌买入", "BUY_ADD": "🟢 加仓"}
@@ -380,6 +381,62 @@ def _force(state, items, today, now, dry):
                 print(f"[runner] 兜底无行情 {it['name']}, 保留信号交引擎兜底")
 
 
+# ---------------- ⑤ 盘中实时破位监控(2026-12-15用户规则) ----------------
+
+def _chand_cached(acct, code, today):
+    """吊灯线按日缓存(盘中每30秒取一次日K太慢); 与EOD exit_chandelier同源"""
+    c = acct.get("_chand")
+    if c and c.get("d") == today:
+        return c.get("v")
+    v = None
+    try:
+        bars = quotes.fetch_kline_bars(code, klt=101, lmt=60)
+        v = _iw.chand_line(bars, today)
+    except Exception as e:
+        print("[runner] 吊灯线获取失败", code, e)
+    acct["_chand"] = {"d": today, "v": v}
+    return v
+
+
+def _watch(state, today, now, dry):
+    """遍历持仓做盘中破位判定: 破吊灯/阶梯止盈/阶梯止损线持续N分钟未拉回 -> 当天卖出
+    三条线与EOD同源, hmax用盘中实时价; 跌停封死跳过"""
+    if not config.INTRADAY_EXIT_EN:
+        return
+    codes = [c for c, a in state["accounts"].items()
+             if a.get("sh", 0) > 0 and not a.get("pending")]
+    if not codes:
+        return
+    px_map = _quotes_px(codes)
+    hh = _hhmm(now)
+    for c in codes:
+        acct = state["accounts"][c]
+        px = px_map.get(c) or 0.0
+        if px <= 0:
+            continue
+        acct["px"] = px
+        if px > (acct.get("hmax") or 0):
+            acct["hmax"] = px            # 盘中实时最高(更保护利润)
+        lc = _last_close(c, today)
+        if _iw.is_limit_down(c, acct.get("name"), px, lc):
+            if acct.get("_ld_warn") != today:
+                acct["_ld_warn"] = today
+                account.append_log(f"{today} {hh} {acct.get('name')}({c}) "
+                                   f"跌停封死{px:.2f}, 破位信号暂不执行", dry=dry)
+            continue
+        acct.pop("_ld_warn", None)
+        r = _iw.evaluate(acct, px, today, hh, chand=_chand_cached(acct, c, today))
+        if not r:
+            continue
+        act, reason, level = r
+        acct["pending"] = {"act": act, "reason": reason, "level": level}
+        it = {"code": c, "name": acct.get("name"), "act": act, "reason": reason,
+              "level": level, "need": None, "sig_low": None,
+              "sh": acct["sh"], "cash": acct.get("cash", 0.0)}
+        _fill(state, it, px, today, dry, via="盘中破位", note=reason)
+        account.save_state(state, dry=dry)
+
+
 # ---------------- 主驱动 ----------------
 
 def _in_win(t, win):
@@ -390,6 +447,8 @@ def _drive(state, items, today, now, dry):
     """执行"当前时刻"应做的阶段(常驻循环每轮调用/dry单轮调用)"""
     t = _hhmm(now)
     meta = _meta(state, today)
+    if "09:30" <= t < "15:00":
+        _watch(state, today, now, dry)
     if _in_win(t, config.QUANT_WIN1):
         _tick(state, items, today, now, dry, "早盘窗口")
     if t >= "14:30" and t < "15:00" and not meta.get("revalued") \

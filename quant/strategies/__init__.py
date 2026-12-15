@@ -12,6 +12,7 @@ from . import (  # noqa: E402,F401  (进出场规则: 顺序=decide询问顺序)
     exit_tier_stop,      # 阶梯止损
     exit_chandelier,     # 吊灯止损(v3默认退出)
     exit_ma10,           # MA10趋势破位(v2.5退出, PICK_V3_EXIT非chand时)
+    exit_replace,        # 时间成本替换(满仓时横盘持仓让位, 2026-12-15方案B)
     exit_scalp_leg,      # scalp腿止盈/止损/超时
     no_reentry,          # v3空仓不自动重入
     buy_trend,           # v2趋势站上买入
@@ -36,7 +37,7 @@ from . import (  # noqa: E402,F401
 from core import adaptive  # noqa: E402
 
 for _n in ("exit_tier_trail", "exit_tier_stop", "exit_chandelier", "exit_ma10",
-           "exit_scalp_leg"):
+           "exit_scalp_leg", "exit_replace"):
     adaptive.register(REGISTRY.get(_n), "exit")
 for _n in ("no_reentry", "buy_trend", "exit_panic_fuse", "buy_scalp"):
     adaptive.register(REGISTRY.get(_n), "entry")

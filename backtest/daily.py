@@ -715,6 +715,14 @@ def run_ps_stock(uni, code, capital, dyn=None):
                             exit_ma = ind["ma%d" % dyn["ma_n"]][j]
                         if cl < exit_ma and not (dyn and dyn.get("ma_exit") is False):
                             px_sell, why = o, "趋势破位"
+                    # 时间成本退出(2026-12-15): 持有D日仍未出现G涨幅 -> 离场(不分盈亏,
+                    # 赚得不够也算"没进展"); 只在价格规则全部未触发时兜底, 不改变既有优先级
+                    if not px_sell and dyn and dyn.get("time_stop_d"):
+                        _td = dyn["time_stop_d"]
+                        _tg = dyn.get("time_stop_gain", 0.05)
+                        if hold_d >= _td and entry > 0 \
+                                and (max(hmax, entry) / entry - 1) < _tg:
+                            px_sell, why = o, "时间成本(%d日)" % _td
                 else:
                     if pc >= mid:
                         px_sell, why = o, "止盈"
