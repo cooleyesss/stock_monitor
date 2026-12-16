@@ -198,7 +198,7 @@ def _stock_payload(code, pos, bars, ops, px):
     win = bars[k0:]
     wdates = {b["dt"][:10] for b in win}
     in_win = [op for op in ops if op["date"] in wdates]
-    cl = bars[-1]["close"]
+    cl = (px or {}).get(code) or bars[-1]["close"]   # 盘中用实时价(2026-12-10), 缺失退回K线收盘
     prev0 = bars[k0 - 1]["close"] if k0 > 0 else None
     chg = []
     for i, b in enumerate(win):
@@ -294,10 +294,12 @@ def build(state, prices=None, rep_date=None, now=None, path=None):
             leg_html += ('<tr><td style="padding-left:3em">' + _esc(tm) + "</td>"
                          + "".join(f"<td>{y}</td>" for y in
                                    [_esc(tg), bp, sp, str(qy),
-                                    _pnl(pn), _esc(stt)]) + "</tr>")
+                                    _pnl(pn), _esc(account.leg_state_short(stt))]) + "</tr>")
     if not leg_grp:
         leg_html += '<tr><td colspan="7" class="mut">今日无T腿配对</td></tr>'
     leg_html += "</table>"
+    if leg_grp:   # 状态图例只说明一次, 避免逐行重复长文案
+        leg_html += f'<div class="mut" style="font-size:12px">{_esc(account.LEG_STATE_LEGEND)}</div>'
 
     # 今日做T总览(总分, 2026-11-03用户需求): 个股合计(总)+逐笔成交(分)
     grp_order = []
@@ -353,13 +355,18 @@ def build(state, prices=None, rep_date=None, now=None, path=None):
                       if t["side"] == "buy" else "—")
                 sp = (account.fmt_price(t["price"])
                       if t["side"] != "buy" else "—")
+            note_txt = t.get("note") or ""
+            strat_txt = t.get("strat") or ""
+            ai_txt = t.get("ai") or ""
+            title_attr = _esc(" | ".join(x for x in [note_txt, strat_txt, ai_txt] if x))
+            # 具体操作行相对个股汇总行缩进(2026-11-09用户需求: 约3个汉字宽);
+            # 调节缩进距离: 改下面的 3em(1em≈1个汉字, 18px≈1.3个汉字)
             cells = [t["time"][:5], _side_tag(t.get("side_txt", t["side"])),
                      str(t["qty"]), bp, sp,
                      f'{t.get("shares_before", "-")}→{t.get("shares_after", "-")}',
                      f'<span class="mut">{_esc(t.get("strat") or "")}</span>']
-            # 具体操作行相对个股汇总行缩进(2026-11-09用户需求: 约3个汉字宽);
-            # 调节缩进距离: 改下面的 3em(1em≈1个汉字, 18px≈1.3个汉字)
-            grp_html += ('<tr><td style="padding-left:3em">' + cells[0] + "</td>"
+            tr_open = f'<tr title="{title_attr}">' if title_attr else '<tr>'
+            grp_html += (tr_open + '<td style="padding-left:3em">' + cells[0] + "</td>"
                          + "".join(f"<td>{x}</td>" for x in cells[1:]) + "</tr>")
     if not grp_order:
         grp_html += '<tr><td colspan="7" class="mut">今日无做T交易</td></tr>'
@@ -393,10 +400,15 @@ def build(state, prices=None, rep_date=None, now=None, path=None):
             missing.append(f"{pos['name']}({code})")
             cl = account.pos_price(state, code, px)
             fl = pos["shares"] * (cl - account.basis_cost(pos))
-            held.append((code, pos, cl, fl, "静态价/无日K*"))
+            held.append((code, pos, cl, fl, "静态价/无日K*", None))
             continue
         stocks[code] = _stock_payload(code, pos, bars, ops_by_code.get(code, []), px)
-        held.append((code, pos, stocks[code]["close"], stocks[code]["float_pnl"], ""))
+        # 当日涨跌幅(2026-12-10用户需求): 现价 vs 昨收(取dt<今日的最后一根, 兼容收盘后未剔除今日bar)
+        _td = now.strftime("%Y-%m-%d")
+        prev_bars = [b for b in bars if b["dt"][:10] < _td]
+        prev_c = prev_bars[-1].get("close") if prev_bars else None
+        chg = ((stocks[code]["close"] / prev_c - 1) * 100) if prev_c else None
+        held.append((code, pos, stocks[code]["close"], stocks[code]["float_pnl"], "", chg))
 
     # 单股今日T盈亏(2026-10-30用户需求): 台账合计(未扣费) + T收益率(买入金额口径)
     t_today = {}
@@ -410,10 +422,12 @@ def build(state, prices=None, rep_date=None, now=None, path=None):
         t_today[c] = (v, (v / t_base * 100) if t_base else None)
 
     pos_rows = []
-    for code, p, pr, fl, tag in sorted(held, key=lambda x: -x[1]["shares"] * x[2]):
+    for code, p, pr, fl, tag, chg in sorted(held, key=lambda x: -x[1]["shares"] * x[2]):
         tv, tvp = t_today.get(code, (None, None))
+        chg_s = (f'<span class="{_cls(chg)}">{chg:+.2f}%</span>'
+                 if chg is not None else '<span class="mut">—</span>')
         pos_rows.append([_esc(p["name"]) + f'<span class="mut">({code})</span>',
-                         str(p["shares"]), account.fmt_price(pr),
+                         str(p["shares"]), account.fmt_price(pr), chg_s,
                          account.fmt_amt(p["shares"] * pr),
                          account.fmt_price(account.basis_cost(p)),
                          _pnl(tv) if tv is not None else '<span class="mut">—</span>',
@@ -476,7 +490,7 @@ def build(state, prices=None, rep_date=None, now=None, path=None):
         .replace("__TBL_T__", grp_html) \
         .replace("__TBL_LEGS__", leg_html) \
         .replace("__TBL_POS__", _tbl(
-            ["股票", "持股", "现价", "市值", "基准成本", "今日T盈亏", "T收益率", "浮动盈亏", "备注"],
+            ["股票", "持股", "现价", "当日涨跌", "市值", "基准成本", "今日T盈亏", "T收益率", "浮动盈亏", "备注"],
             pos_rows))
     path = path or DASH_PATH
     with open(path, "w", encoding="utf-8") as f:

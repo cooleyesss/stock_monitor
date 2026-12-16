@@ -1019,7 +1019,8 @@ def _trade_cards(state, fills, rep_date):
 
 
 def build_report(state, fills, last_closes, rep_date, sel=None, stale=None, plans=None,
-                obs=None, cal=None, menv=None, theme=None, mview=None, mflow=None):
+                obs=None, cal=None, menv=None, theme=None, mview=None, mflow=None,
+                labels=None):
     """复盘日报HTML: 账户概况(含昨日环比与空仓资金理由) + 持仓明细(含明日信号)
     + 本次成交 + 日后操作计划 + 智能选股
     stale: 本次未取到日K的持仓代码(估值回退到最近一次收盘价, 需显式标注)
@@ -1080,13 +1081,22 @@ def build_report(state, fills, last_closes, rep_date, sel=None, stale=None, plan
             nm += " [选股]"
         if code in (stale or []):
             nm += notify.colored("(行情缺失)", config.C_GRAY)
+        lab = (labels or {}).get(code)
+        lab_items = (lab.get("all") or []) if isinstance(lab, dict) else ([lab] if lab else [])
+        lab_txt = notify.colored(
+            " / ".join(lab_items),
+            config.C_GREEN if any(x in ("放量下跌", "放量跌破", "均量线死叉") for x in lab_items)
+            else (config.C_RED if any(x in ("缩量新高", "放量突破", "均量线金叉") for x in lab_items)
+                  else config.C_GRAY)) \
+            if lab_items else notify.colored("-", config.C_GRAY)
         pos_rows.append([nm, str(a["sh"]) if a["sh"] > 0 else "0",
                          f"{a['cost']:.3f}" if a["cost"] > 0 else "-",
                          f"{cl:.3f}" if cl else "-", pnl_txt,
-                         f"{a['cash']:,.2f}", leg, _sig_cell(a)])
+                         f"{a['cash']:,.2f}", leg, lab_txt, _sig_cell(a)])
     if pos_rows:
         body += notify.sec("持仓明细与明日信号") + notify.table(
-            ["股票", "持股", "成本", "现价", "浮动盈亏", "子账户现金", "腿", "明日信号"],
+            ["股票", "持股", "成本", "现价", "浮动盈亏", "子账户现金", "腿",
+             "日级标签", "明日信号"],
             pos_rows)
     if stale:
         body += notify.colored(

@@ -663,18 +663,30 @@ def run_ps_stock(uni, code, capital, dyn=None):
                             px_sell, why = o, "超买清仓"
                     # 动态止盈止损: 阶梯移动止盈(浮盈越大带宽越宽) > 固定trail > 浮盈保本 > MACD死叉/均线退出
                     trail = dyn.get("trail") if dyn else None
+                    trail_line = None
                     if dyn and dyn.get("trail_tiers"):
-                        pf = pc / entry - 1 if entry > 0 else 0.0
-                        for _th, _t in dyn["trail_tiers"]:
-                            if pf >= _th:
-                                trail = _t
-                                break
+                        _tt = dyn["trail_tiers"]
+                        if _tt and all(m > 1 for _th, m in _tt):
+                            # 成本锁利口径(2026-12-16): 倍数>1, 最高浮盈达档 -> 线=成本×倍数
+                            pfh_ = hmax / entry - 1 if entry > 0 else 0.0
+                            for _th, _m in _tt:
+                                if pfh_ >= _th:
+                                    trail_line = entry * _m
+                                    break
+                        else:
+                            pf = pc / entry - 1 if entry > 0 else 0.0
+                            for _th, _t in _tt:
+                                if pf >= _th:
+                                    trail = _t
+                                    break
                     # 波动率自适应: 带宽=k×入场ATR%, 浮盈档<15%/15~30%/≥30%对应k1/k2/k3
                     if dyn and dyn.get("trail_atr") and leg_atr_pct > 0 and entry > 0:
                         k1, k2, k3 = dyn["trail_atr"]
                         pf = pc / entry - 1
                         trail = (k3 if pf >= 0.30 else (k2 if pf >= 0.15 else k1)) \
                             * leg_atr_pct
+                    if not px_sell and trail_line and cl <= trail_line:
+                        px_sell, why = o, "锁利止盈"
                     if not px_sell and trail and cl <= hmax * (1 - trail):
                         px_sell, why = o, "移动止盈%.0f%%" % (trail * 100)
                     # 止损为独立判定(不进elif链), 否则配置止损参数后会吞掉下方MA10趋势破位

@@ -385,6 +385,15 @@ def _handle_signal(state, code, name, side, q, plan, lot, ind, now, dry,
     # ── 统一微信推送(告警+投票+AI+成交+当日T汇总 一条搞定) ──
     sig = "低吸" if side == "buy" else "高抛"
     prefix = "[观察] " if obs else ""
+    # 拼操作理由: T区到位 + 量比达标 + 投票共振(如有)
+    reason_parts = [f"T区触发({zone})"]
+    if vr is not None:
+        reason_parts.append(f"量比{vr:.1f}{vr_cond}")
+    if eval_res:
+        s = eval_res[side]
+        reason_parts.append(f"量化评分{s['score']:.2f}/{s['thr']:.2f}")
+    reason_parts.append(f"止损线{account.fmt_price(plan.get('stop_loss', [0])[0])}")
+    op_reason = " | ".join(reason_parts)
     if rec:
         title = f"{prefix}{'🚀🚀🚀' if side == 'buy' else '🎯🎯🎯'} {sig}买入·已成交 {name}" \
             if side == "buy" else f"{prefix}🎯🎯🎯 {sig}卖出·已成交 {name}"
@@ -402,6 +411,7 @@ def _handle_signal(state, code, name, side, q, plan, lot, ind, now, dry,
         rsi_line,
         _ai_html(ai),
         _exec_html(rec),
+        (notify.colored(f"💡 操作理由: {op_reason}", config.C_ORANGE)),
         ("" if rec and not skip_txt else
          (f"<br>⛔ 未成交: {skip_txt}" if skip_txt else "")),
         account.today_t_summary_html(state),

@@ -86,20 +86,60 @@ def _codes_of_item(item):
 
 # ---------------- 盘中轮询(秒级告警) ----------------
 def _seen_store():
-    """已读快讯realSort去重档(跨重启); 只保留最近N条防膨胀"""
+    """已读快讯realSort去重档 + 已推标题档(跨重启); 只保留最近N条防膨胀
+    返回 (seen, pushed); pushed: [[归一化标题, "YYYY-MM-DD HH:MM:SS"], ...]"""
     path = config.NEWS_SEEN_FILE
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, list) else []
     except Exception:
-        return []
+        return [], []
+    if isinstance(data, list):        # 旧版只存realSort
+        return data, []
+    if isinstance(data, dict):
+        return (data.get("seen") or [], data.get("pushed") or [])
+    return [], []
 
 
-def _seen_save(sorts):
+def _seen_save(sorts, pushed=()):
     os.makedirs(os.path.dirname(config.NEWS_SEEN_FILE), exist_ok=True)
     with open(config.NEWS_SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(sorts[-config.NEWS_SEEN_KEEP:], f)
+        json.dump({"seen": sorts[-config.NEWS_SEEN_KEEP:],
+                   "pushed": list(pushed)[-100:]}, f)
+
+
+# 快讯标题里不区分事件的套话, 归一化时剔掉, 避免"【公告】XX"与"XX"被判为不同
+_NOISE = ("快讯", "重磅", "独家", "最新", "突发", "公告", "消息", "刚刚")
+
+
+def _norm_title(title):
+    s = "".join(ch for ch in (title or "") if ch.isalnum())   # 去标点/空格/表情
+    for w in _NOISE:
+        s = s.replace(w, "")
+    return s
+
+
+def _similar(a, b):
+    if not a or not b:
+        return False
+    if a in b or b in a:
+        return True
+    A = {a[i:i + 2] for i in range(len(a) - 1)}
+    B = {b[i:i + 2] for i in range(len(b) - 1)}
+    return bool(A and B) and len(A & B) / len(A | B) >= config.NEWS_DEDUP_SIM
+
+
+def _dup_pushed(title, pushed, now):
+    """同事件去重: 窗口内已推过相似标题 -> True"""
+    key = _norm_title(title)
+    for rec in pushed:
+        try:
+            t, ts = rec[0], datetime.datetime.strptime(rec[1], "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            continue
+        if (now - ts).total_seconds() <= config.NEWS_DEDUP_MIN * 60 and _similar(key, t):
+            return True
+    return False
 
 
 def _hit_hot_kw(item):
@@ -116,24 +156,30 @@ def poll(now, holding_codes, dry=False):
     except Exception as e:
         print("[新闻雷达] 快讯拉取失败:", str(e)[:80])
         return
-    seen = _seen_store()
+    seen, pushed = _seen_store()
     seen_set = set(seen)
     fresh = [x for x in items if x["realSort"] not in seen_set][:config.NEWS_POLL_MAX]
     if not fresh:
         return
-    _seen_save(seen + [x["realSort"] for x in fresh])
+    _seen_save(seen + [x["realSort"] for x in fresh], pushed)
     for it in fresh:
         hits = _codes_of_item(it) & set(holding_codes)
         if not (hits or _hit_hot_kw(it)):
             continue                      # 与持仓无关且无重磅词, 不打扰
-        _alert_one(it, sorted(hits), dry)
+        if _dup_pushed(it["title"], pushed, now):
+            print(f"[新闻雷达] 同事件已推过, 跳过: {it['title'][:40]}")
+            continue                      # 同一条消息换标题重发, 不重复打扰
+        rec = _alert_one(it, sorted(hits), dry, now)
+        if rec:
+            pushed.append(rec)
+    _seen_save(seen + [x["realSort"] for x in fresh], pushed)
 
 
-def _alert_one(item, hits, dry):
-    """单条候选快讯: LLM判定重大级才推送"""
+def _alert_one(item, hits, dry, now):
+    """单条候选快讯: LLM判定重大级才推送; 推送成功返回已推记录, 否则None"""
     title = item["title"]
     if not item["showTime"] or item["showTime"] < datetime.date.today().isoformat():
-        return                            # 只告警当日快讯(启动积压的老消息不推)
+        return None                       # 只告警当日快讯(启动积压的老消息不推)
     j = _json_of(_llm(
         "你是A股新闻快评员。判断以下快讯对A股市场的重要性与方向。\n"
         f"【快讯】{item['showTime']} {title}\n{item['summary'][:300]}\n\n"
@@ -142,16 +188,14 @@ def _alert_one(item, hits, dry):
         '"sectors": ["受益/受损板块名"], "brief": "30字内点评"}'))
     level = (j or {}).get("level", "")
     if level != "重大":
-        return                            # 一般级不推送(8:45汇总覆盖)
+        return None                       # 一般级不推送(8:45汇总覆盖)
     d = (j or {}).get("dir", "中性")
     sectors = "、".join((j or {}).get("sectors") or []) or "—"
     icon = "🔴利好" if d == "利好" else ("🟢利空" if d == "利空" else "⚪中性")
-    color = config.C_RED if d == "利空" else (
-        config.C_GREEN if d == "利好" else config.C_GRAY)   # A股红涨绿跌: 利空红? 统一用橙
     print(f"[新闻雷达] 重大{d}: {title[:40]}")
     if dry:
         print(f"[DRY-新闻雷达] 推送跳过: {icon} {title[:50]}")
-        return
+        return None
     notify.send(
         f"🚨 新闻雷达·重大{d}",
         "<br>".join([
@@ -160,6 +204,7 @@ def _alert_one(item, hits, dry):
             (f"⚠️ 关联持仓: {', '.join(hits)}" if hits else ""),
             f"💬 {(j or {}).get('brief', '')}",
             notify.colored("仅供观察参考, 不构成操作指令", config.C_GRAY)]))
+    return (_norm_title(title), now.strftime("%Y-%m-%d %H:%M:%S"))
 
 
 # ---------------- 8:45 隔夜汇总 ----------------

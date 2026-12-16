@@ -6,9 +6,12 @@
 注意: 只读本项目数据文件 + 持仓母表, 不持有全局状态, 不与盘中 runner 抢写;
       持仓保存复用 holdings_editor 的母表/分发逻辑。"""
 import argparse
+import datetime
 import json
 import os
 import sys
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -51,6 +54,10 @@ class Handler(BaseHTTPRequestHandler):
                 end=(qs.get("end") or [None])[0],
                 n=(qs.get("n") or [None])[0]),
             "/api/holdings": lambda: api.holdings_get(),
+            "/api/quote": lambda: api.holdings_quotes(
+                (qs.get("codes") or [""])[0].split(",")),
+            "/api/qmt/status": lambda: api.qmt_status(),
+            "/api/qmt/holdings": lambda: api.qmt_holdings(),
         }
         fn = routes.get(path)
         if not fn:
@@ -76,6 +83,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/holdings/distribute":
                 return self._json(api.holdings_distribute(
                     tt=bool(payload.get("tt")), qt=bool(payload.get("qt"))))
+            if path == "/api/holdings/ocr":
+                return self._json(api.holdings_ocr(payload.get("img") or ""))
         except Exception as e:
             return self._json({"ok": False, "msg": f"{type(e).__name__}: {e}"}, 500)
         return self._json({"ok": False, "msg": "未知路由"}, 404)
@@ -95,12 +104,61 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def _log(msg):
+    print(f"[{datetime.datetime.now():%H:%M:%S}] {msg}", flush=True)
+
+
+def _is_trading_day(now=None):
+    """交易日近似判断(与项目 market_opened 同口径: 工作日视为交易日, 节假日不单独剔除)"""
+    now = now or datetime.datetime.now()
+    return now.weekday() < 5
+
+
+def _eod_scheduler_loop():
+    """每个交易日 15:05 刷新日级标签; 失败则每 5 分钟重试到 17:00。"""
+    import eod_refresh
+    while True:
+        now = datetime.datetime.now()
+        # 下一个 15:05
+        target = now.replace(hour=15, minute=5, second=0, microsecond=0)
+        if now >= target:
+            target += datetime.timedelta(days=1)
+        wait = (target - now).total_seconds()
+        _log(f"[EOD调度] 下次刷新 {target:%Y-%m-%d %H:%M}, 等待 {int(wait)}s")
+        time.sleep(wait)
+
+        # 到点: 非交易日跳过(等下一天)
+        if not _is_trading_day(target):
+            _log(f"[EOD调度] {target:%Y-%m-%d} 非交易日, 跳过")
+            continue
+
+        # 交易日: 刷新, 失败每 5 分钟重试直到 17:00
+        deadline = target.replace(hour=17, minute=0)
+        attempt = 0
+        while datetime.datetime.now() < deadline:
+            attempt += 1
+            try:
+                _log(f"[EOD调度] 第 {attempt} 次尝试刷新日级标签...")
+                eod_refresh.refresh_eod_labels(log=_log)
+                _log("[EOD调度] 日级标签刷新完成")
+                break
+            except Exception as e:
+                _log(f"[EOD调度] 第 {attempt} 次失败: {e}, 5分钟后重试")
+                time.sleep(300)
+        else:
+            _log("[EOD调度] 已到 17:00 仍未成功, 放弃今天")
+
+
 def main(port=8777):
     os.makedirs(os.path.dirname(INDEX_FILE), exist_ok=True)
+    # 启动 EOD 定时刷新线程(daemon, 随主进程退出)
+    t = threading.Thread(target=_eod_scheduler_loop, daemon=True)
+    t.start()
     url = f"http://127.0.0.1:{port}"
     print(f"实时看板已启动: {url}  (Ctrl+C 退出)")
     print(f"  首页大盘研判+主线脉络 / ttrade / quant  三标签")
     print(f"  持仓编辑抽屉 -> 复用 mystock_test.csv 母表 + 分发到 quant/ttrade")
+    print(f"  [EOD] 每交易日 15:05 自动刷新日级标签")
     ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
 
 

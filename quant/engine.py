@@ -135,9 +135,16 @@ def run(dry=False, push=True, now=None, dash=True):
     except Exception as e:
         print("[量化] 主线演变脉络生成失败:", e)
     idle_reason = report._idle_cash_reason(state, cal, rep_date, sel=sel, menv=menv)
+    # 日级量价标签(2026-12-13): 与dashboard看板同口径, 信息层不参与决策
+    try:
+        from common import labels as labels_mod
+        labels = {c: labels_mod.daily_labels(b) for c, b in bars_map.items() if b}
+    except Exception as e:
+        print("[量化] 日级标签计算失败(不影响日报):", e)
+        labels = {}
     body, total, chg = report.build_report(state, fills, last_closes, rep_date, sel, stale, plans,
                                            obs=obs, cal=cal, menv=menv, theme=ctx.theme,
-                                           mview=mview, mflow=mflow)
+                                           mview=mview, mflow=mflow, labels=labels)
     _record_equity(state, rep_date, total)          # 逐日权益(供dashboard画曲线)
     account.append_log(
         f"===== 量化日报 {rep_date} ===== 总资产{total:,.2f} "

@@ -117,7 +117,7 @@ def evaluate(code, bars, holding=0, mkt_cl=None):
 def build_exit_plan(a, bars):
     """持仓出场线 + 阶梯止盈分档(2026-11-21 日报"日后操作计划"结构化改造, 引擎/dashboard共用)
     与 decide() 同口径:
-      阶梯止盈: 按当前收盘浮盈pf取带宽档(升档即放宽), 触发线=hmax×(1-带宽), 先吸收最新收盘入hmax
+      阶梯止盈: 按最高浮盈pfh=hmax/entry-1取档(只上不下), 触发线=entry×档系数(成本锁利)
       阶梯止损: 按最高浮盈pfh=hmax/entry-1取档(只上不下), 线=entry×档系数
       趋势破位: v3吊灯=N日最高收盘-k×ATR14; 否则MA10临界价
     返回 {"sh","entry","close","hmax","pf","pfh","lines","tiers"}
@@ -159,10 +159,10 @@ def build_exit_plan(a, bars):
     cur_th = None
     if config.DYN_TRAIL_EN:
         for th, t in config.DYN_TRAIL_TIERS:
-            if pf >= th:
+            if pfh >= th:
                 cur_th = th
-                lines.append({"kind": f"阶梯止盈{t * 100:.0f}%档", "price": hmax * (1 - t),
-                              "note": f"当前浮盈{pf * 100:+.1f}% → 最高收盘{hmax:.2f}×{1 - t:.2f}"})
+                lines.append({"kind": f"阶梯止盈{(t - 1) * 100:.0f}%档", "price": ent * t,
+                              "note": f"最高浮盈{pfh * 100:+.1f}% → 成本{ent:.2f}×{t:.2f}"})
                 break
         if config.DYN_STOP_EN:
             for th, ln in config.DYN_STOP_TIERS:
@@ -176,13 +176,11 @@ def build_exit_plan(a, bars):
         for i, (th, t) in enumerate(asc):
             nxt = asc[i + 1][0] if i + 1 < len(asc) else None
             band = (f"≥{th * 100:.0f}%" if nxt is None
-                    else (f"<{nxt * 100:.0f}%" if th == 0
+                    else (f"<{nxt * 100:.0f}%" if i == 0
                           else f"{th * 100:.0f}~{nxt * 100:.0f}%"))
-            enter = ent * (1 + th)
             cur = (cur_th == th)
-            base = hmax if cur else enter         # 非当前档: 按升档进入价估算
-            tiers.append({"band": band, "bw": t, "enter": enter if th > 0 else None,
-                          "line": base * (1 - t), "est": not cur, "cur": cur})
+            tiers.append({"band": band, "bw": t - 1, "enter": ent * t,
+                          "line": ent * t, "est": not cur, "cur": cur})
     lines.sort(key=lambda l: -(l["price"] or 0))  # 触发价最高者最可能先触发
     return {"sh": a["sh"], "entry": ent, "close": close, "hmax": hmax,
             "pf": pf, "pfh": pfh, "lines": lines, "tiers": tiers}

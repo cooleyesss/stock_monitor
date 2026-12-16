@@ -17,11 +17,12 @@ class ExitTierTrail(adaptive.Rule):
         st, pc = ctx.st, ctx.pc
         st["hmax"] = max(st.get("hmax", 0.0), pc)       # 峰值跟踪(每根收盘吸收)
         ent = st.get("entry_px") or st.get("cost") or 0.0   # 不含费入场价优先
-        pf = (pc / ent - 1) if ent > 0 else 0.0
+        pfh = (st["hmax"] / ent - 1) if ent > 0 else 0.0    # 最高浮盈(只上不下)
         for _th, _t in config.DYN_TRAIL_TIERS:
-            if pf >= _th:
-                if st["hmax"] > 0 and pc <= st["hmax"] * (1 - _t):
-                    return {"act": "SELL", "reason": "移动止盈%.0f%%" % (_t * 100),
-                            "level": round(st["hmax"] * (1 - _t), 4)}
+            if pfh >= _th:
+                line = ent * _t                             # 成本锁利线
+                if pc <= line:
+                    return {"act": "SELL", "reason": "锁利%.0f%%" % ((_t - 1) * 100),
+                            "level": round(line, 4)}
                 break
         return None

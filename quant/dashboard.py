@@ -640,10 +640,24 @@ window.__drawQEq(null);
 (function(){const C=Q.plans_cards||[];const P=Q.plans||[];const el=document.getElementById('plans');
  if(!C.length&&!P.length){el.innerHTML='<div class="mut">暂无计划</div>';return;}
  let h=C.map(c=>`<div class="plancard">${c}</div>`).join('');
- if(P.length){const H=Q.plans_head||['标的','明日动作','计划与触发条件'];
+ if(P.length){const H0=Q.plans_head||['标的','明日动作','计划与触发条件'];
+  const H=H0.slice();const ins=H[0]==='标的'&&H.indexOf('当日涨跌')<0;
+  if(ins)H.splice(1,0,'当日涨跌');   // 当日涨跌列(2026-12-10用户需求): 仅看板展示, 不改后端7列结构
   h+='<table class="plantbl"><tr>'+H.map(x=>`<th>${x}</th>`).join('')+'</tr>';
-  for(const r of P){h+=`<tr class="${r[0]?'grp':''}">`
-   +H.map((_,i)=>`<td>${r[i]===undefined||r[i]===null?'':r[i]}</td>`).join('')+'</tr>';}
+  for(const r of P){
+   const m=String(r[0]||'').match(/\d{6}/);
+   const ss=(m&&Q.stocks)?Q.stocks[m[0]]:null;
+   const pv=(ss&&ss.chg&&ss.chg.length)?ss.chg[ss.chg.length-1]:null;
+   const pctCell=pv==null?'<span class="mut">-</span>'
+     :`<span class="${clr(pv)}">${pv>=0?'+':''}${(pv*100).toFixed(2)}%</span>`;
+   h+=`<tr class="${r[0]?'grp':''}">`;
+   for(let i=0;i<H.length;i++){
+    let v;
+    if(H[i]==='当日涨跌')v=pctCell;
+    else v=r[ins?(i>1?i-1:i):i];
+    h+=`<td>${v===undefined||v===null?'':v}</td>`;
+   }
+   h+='</tr>';}
   h+='</table>';}
  el.innerHTML=h;})();
 
@@ -749,6 +763,7 @@ window.__qs_state={};
    <span><b>${s.name} (${c})</b>${s.pool?' <span class="tag h">选股</span>':''}　
    ${s.days[0].slice(5)}~${s.days[s.days.length-1].slice(5)} 区间 ${pct1(s.range_chg)}</span>
    <span>持股 <b>${s.sh}</b> · 成本 ${s.cost?s.cost.toFixed(3):'-'} · 现价 ${s.close.toFixed(3)} ·
+   当日 <b class="${(s.chg&&s.chg.length&&s.chg[s.chg.length-1]!=null)?clr(s.chg[s.chg.length-1]):'mut'}">${(s.chg&&s.chg.length&&s.chg[s.chg.length-1]!=null)?pct1(s.chg[s.chg.length-1]):'-'}</b> ·
    浮盈 <b class="${s.pnl_pct==null?'mut':clr(s.pnl_pct)}">${s.pnl_pct==null?'-':pctQ(s.pnl_pct)}</b> ·
    ${s.leg}${s.hold_d?'('+s.hold_d+'日)':''} · 信号 <b>${s.sig}</b></span></div>
   <canvas id="qc_${c}" height="190"></canvas>

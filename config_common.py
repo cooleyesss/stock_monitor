@@ -127,6 +127,16 @@ FEE_COMMISSION_MIN = 5.0      # 佣金最低5元
 FEE_TRANSFER = 0.00001        # 过户费 十万分之一(双向, 仅股票)
 FEE_STAMP_SELL = 0.0005       # 印花税 万5(仅卖出, 仅股票; ETF全免只收佣金)
 
+# ---------------- 国金QMT(迅投)接入 ----------------
+# 只读接入: 行情(xtdata) + 持仓/资金/成交(xttrader), 不下单。
+# 需要: ①QMT客户端常驻登录并开启"极简模式/xtquant服务" ②下面填资金账号
+QMT_ENABLED = os.environ.get("QMT_ENABLED", "1") == "1"
+QMT_CLIENT_DIR = os.environ.get("QMT_CLIENT_DIR", r"D:\国金QMT交易端模拟")
+QMT_USERDATA_DIR = os.environ.get(
+    "QMT_USERDATA_DIR", os.path.join(QMT_CLIENT_DIR, "userdata_mini"))
+QMT_ACCOUNT_ID = os.environ.get("QMT_ACCOUNT_ID", "")  # 资金账号; 留空=只做行情不查账户
+QMT_SESSION_ID = int(os.environ.get("QMT_SESSION_ID", "20261215"))
+
 # ---------------- 微信推送(PushPlus) ----------------
 PUSHPLUS_TOKEN = ""         # PushPlus 推送令牌(个性化, 在 config_local.py 配置; 留空=不推送)
 

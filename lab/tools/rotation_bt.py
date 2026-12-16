@@ -33,6 +33,7 @@ FEE_BUY, FEE_SELL = 0.00025, 0.00075    # 佣金+过户/印花税近似
 
 TRAIL_TIERS = [(0.30, 0.15), (0.15, 0.10), (0.0, 0.06)]
 STOP_TIERS = [(0.50, 1.10), (0.25, 1.03), (0.0, 0.88)]
+TRAIL_COST = False            # True=止盈线改为"成本×(1+带宽)"锁利(最高浮盈达档后生效)
 CHAND_N, CHAND_K = 22, 2.0
 MAX_BUY_PER_DAY = 2           # 每日最多新建仓(对齐 PICK_TOPK)
 
@@ -266,7 +267,11 @@ def run_portfolio(codes, cal, O, C, H, L, K, cand, params, ind, mkt_ok, scores=N
             if not why:
                 for th, bw in TRAIL_TIERS:
                     if pf >= th:
-                        if px <= p["hmax"] * (1 - bw):
+                        if TRAIL_COST:
+                            # 成本锁利: 最高浮盈曾达该档 -> 线=成本×(1+带宽), 跌破即卖
+                            if p["hmax"] >= ent * (1 + bw) and px <= ent * (1 + bw):
+                                why = "移动止盈(成本锁利)"
+                        elif px <= p["hmax"] * (1 - bw):
                             why = "移动止盈"
                         break
             if not why:

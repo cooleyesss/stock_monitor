@@ -49,10 +49,10 @@ def lines(acct, px):
             stop, stop_cn = ent * ln, f"最高浮盈{pfh * 100:.0f}%档→成本×{ln:.2f}"
             break
     trail, trail_cn = None, ""
-    for th, bw in config.DYN_TRAIL_TIERS:
+    for th, mult in config.DYN_TRAIL_TIERS:
         if pfh >= th:
-            trail = hmax * (1 - bw)
-            trail_cn = f"最高浮盈{pfh * 100:.0f}%档→最高价回撤{bw * 100:.0f}%"
+            trail = ent * mult
+            trail_cn = f"最高浮盈{pfh * 100:.0f}%档→成本×{mult:.2f}(锁利{(mult - 1) * 100:.0f}%)"
             break
     return stop, trail, stop_cn, trail_cn
 

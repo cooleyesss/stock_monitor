@@ -43,6 +43,20 @@ class Ctx:
         self.stall_hot = False
         self.pt_today = False
         self.traded = False
+        # 整体仓位占比 = 本票市值 / 总资产(小仓位票决定是否走半仓单档, 见 reverse_t_open)
+        self.pos_ratio = self._calc_pos_ratio()
+
+    def _calc_pos_ratio(self):
+        """本票占总资产比例(用 last_prices + 本轮现价估值); 算不出返回0"""
+        try:
+            prices = dict(self.state.get("last_prices") or {})
+            prices[self.code] = self.p
+            asset = account.total_asset(self.state, prices)
+            if asset <= 0:
+                return 0.0
+            return (self.shares * self.p) / asset
+        except Exception:
+            return 0.0
 
     # ---- 派生信号(首次访问时计算并缓存; 纯计算无副作用) ----
     def _signals(self):

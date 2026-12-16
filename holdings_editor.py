@@ -40,6 +40,9 @@ td{padding:2px 4px;border-bottom:1px solid #333}
 td input{width:100%;box-sizing:border-box;background:#22282e;color:#dde;border:1px solid #3a434d;border-radius:4px;padding:4px 6px}
 td input.ro{background:transparent;border-color:transparent;color:#9aa}
 tr.hl td input{background:#3a3320;border-color:#6b5b2a;color:#ffe9a8}
+td input.calc{background:transparent;border-color:transparent;color:#8fa8c8;font-weight:700}
+td input.up{color:#ff6b5e}
+td input.down{color:#1dc981}
 button{cursor:pointer;background:#3f4a5a;color:#fff;border:0;border-radius:6px;padding:7px 16px;font-size:14px;margin:10px 6px 0 0}
 button.warn{background:#7a3a3a}
 button.blue{background:#2f5a8a}
@@ -63,16 +66,63 @@ __DIST__
 <span class=msg id=msg></span>
 <div class=hint>__HINT__</div>
 <script>
+var ISW = __ISW__;
 var HEAD = __HEAD__;
 function cell(v){return '<td><input value="'+(v==null?'':String(v).replace(/"/g,'&quot;'))+'"></td>'}
+function delRow(b){var t=b.closest('tr');if(t)t.remove()}
 function buildRow(vals,hl){
   var tr=document.createElement('tr');
   if(hl)tr.className='hl';
   tr.innerHTML=HEAD.map(function(h,i){return cell(vals&&vals[i]!=null?vals[i]:'')}).join('')
-    +'<td><button class=warn onclick="this.closest(\'tr\').remove()">删</button></td>';
+    +'<td><button class=warn onclick="delRow(this)">删</button></td>';
   return tr;
 }
-function addRow(){document.querySelector('#grid tbody').appendChild(buildRow(null,false))}
+/* ---- 持仓页: 隐藏券商/代码, 市值/盈亏/盈亏比只读自动算 ---- */
+function hCalc(tr){
+  var g=function(s){var e=tr.querySelector(s);return e?e.value:''};
+  var n=function(s){var v=parseFloat(String(s||'').replace(/,/g,''));return isFinite(v)?v:null};
+  var cost=n(g('.hcost')),px=n(g('.hpx')),qty=n(g('.hqty'));
+  var mv='',pnl='',pctr='',cls='';
+  if(qty!==null&&px!==null)mv=(px*qty).toFixed(2);
+  if(qty!==null&&px!==null&&cost!==null&&cost>0){
+    pnl=((px-cost)*qty).toFixed(2);
+    pctr=((px/cost-1)*100).toFixed(2)+'%';
+    cls=px>cost?'up':(px<cost?'down':'');
+  }
+  var put=function(sel,val){var e=tr.querySelector(sel);if(e)e.value=val};
+  put('.hmv',mv);put('.hpnl',pnl);put('.hpctr',pctr);
+  ['.hpnl','.hpctr'].forEach(function(s){
+    var e=tr.querySelector(s);if(!e)return;
+    e.classList.remove('up','down');if(cls)e.classList.add(cls);
+  });
+}
+function hRow(v,hl){
+  v=v||{};
+  var tr=document.createElement('tr');
+  if(hl)tr.className='hl';
+  var f=function(c,val,extra){return '<td><input class="'+c+'" '+(extra||'')+
+    ' value="'+(val==null?'':String(val).replace(/"/g,'&quot;'))+'"></td>'};
+  tr.innerHTML='<td><input type=hidden class=hb value="'+(v.broker||'')+'">'
+    +'<input type=hidden class=hc value="'+(v.code||'')+'">'
+    +'<input class=hn value="'+(v.name==null?'':String(v.name).replace(/"/g,'&quot;'))+'"></td>'
+    +f('hcost',v.cost)+f('hpx',v.px)+f('hqty',v.qty)
+    +f('hmv calc',v.mv,'readonly')+f('hpnl calc',v.pnl,'readonly')
+    +f('hpctr calc',v.pctr,'readonly')
+    +f('hdate',v.date)+f('hnote',v.note)
+    +'<td><button class=warn onclick="delRow(this)">删</button></td>';
+  hCalc(tr);
+  return tr;
+}
+function addRow(){
+  if(ISW){document.querySelector('#grid tbody').appendChild(buildRow(null,false));return}
+  document.querySelector('#grid tbody').appendChild(hRow({},false));
+}
+document.addEventListener('input',function(e){
+  if(ISW)return;
+  var t=e.target;
+  if(t&&(t.classList.contains('hcost')||t.classList.contains('hpx')
+         ||t.classList.contains('hqty')))hCalc(t.closest('tr'));
+});
 function ocr(){
   var f=document.getElementById('shot').files[0];
   if(!f){document.getElementById('ocrmsg').textContent='请先选择截图';return}
@@ -85,7 +135,30 @@ function ocr(){
     .then(function(j){
       document.getElementById('ocrmsg').textContent=j.msg||'';
       document.getElementById('ocrhint2').textContent=((j.cash!=null)?('识别到可用资金 '+j.cash+' 元, 请手动更新对应"可用"行; '):'')+(j.warn||'');
-      (j.rows||[]).forEach(function(r){document.querySelector('#grid tbody').appendChild(buildRow(r,true))});
+      var tbody=document.querySelector('#grid tbody');
+      (j.rows||[]).forEach(function(r){
+        if(ISW){tbody.appendChild(buildRow(r,true));return}
+        var tr=null;
+        if(r.code){
+          Array.prototype.forEach.call(tbody.querySelectorAll('tr'),function(x){
+            var h=x.querySelector('.hc');
+            if(!tr&&h&&h.value===r.code)tr=x;
+          });
+        }
+        if(!tr&&r.name){   // 手工新增行没有代码时, 按股票名称匹配, 避免重复行
+          Array.prototype.forEach.call(tbody.querySelectorAll('tr'),function(x){
+            var n=x.querySelector('.hn');
+            if(!tr&&n&&n.value===r.name)tr=x;
+          });
+        }
+        if(!tr){tr=hRow({},true);tbody.appendChild(tr)}
+        tr.className='hl';
+        var set=function(s,v){var e=tr.querySelector(s);if(e&&v!=null&&v!=='')e.value=v};
+        set('.hc',r.code);set('.hb',r.broker);set('.hn',r.name);
+        set('.hcost',r.cost);set('.hpx',r.px);set('.hqty',r.qty);
+        set('.hdate',r.date);set('.hnote',r.note);
+        hCalc(tr);
+      });
     })
     .catch(function(e){document.getElementById('ocrmsg').textContent='识别失败: '+e});
   };
@@ -93,12 +166,24 @@ function ocr(){
 }
 function save(){
   var rows=[];
-  document.querySelectorAll('#grid tbody tr').forEach(function(tr){
-    var r=[];tr.querySelectorAll('input').forEach(function(i){r.push(i.value)});
-    if(r.some(function(x){return x.trim()!==''}))rows.push(r);
-  });
+  if(ISW){
+    document.querySelectorAll('#grid tbody tr').forEach(function(tr){
+      var r=[];tr.querySelectorAll('input').forEach(function(i){r.push(i.value)});
+      if(r.some(function(x){return x.trim()!==''}))rows.push(r);
+    });
+  }else{
+    document.querySelectorAll('#grid tbody tr').forEach(function(tr){
+      var g=function(s){var e=tr.querySelector(s);return e?e.value:''};
+      var rec={'券商':g('.hb'),'股票名称':g('.hn'),'代码':g('.hc'),'成本':g('.hcost'),
+               '现价':g('.hpx'),'持股':g('.hqty'),'市值':g('.hmv'),'盈亏':g('.hpnl'),
+               '盈亏比':g('.hpctr'),'更新日期':g('.hdate'),'备注':g('.hnote')};
+      if(![rec['股票名称'],rec['代码'],rec['成本'],rec['现价'],rec['持股']]
+          .some(function(x){return (x||'').trim()!==''}))return;
+      rows.push(HEAD.map(function(h){return rec[h]!==undefined?rec[h]:''}));
+    });
+  }
   var ad=document.getElementById('autoDist');
-  fetch(location.pathname==='/watch'?'/watch/save':'/save',{method:'POST',
+  fetch(ISW?'/watch/save':'/save',{method:'POST',
     headers:{'Content-Type':'application/json'},body:JSON.stringify({rows:rows,auto:ad?ad.checked:false})})
   .then(function(r){return r.json()})
   .then(function(j){document.getElementById('msg').textContent=j.msg;
@@ -115,21 +200,23 @@ function dist(tt,qt){
 </body></html>"""
 
 OCRBOX = """<div class=ocrbox>
-<b>📷 券商截图识别</b>
+<b>📷 持仓截图识别</b>
 <input type=file id=shot accept="image/*">
-<input type=text id=broker placeholder="券商名">
-<button class=blue onclick="ocr()">🔍 识别并追加(识别行高亮, 请人工修正)</button>
+<button class=blue onclick="ocr()">🔍 识别并更新持仓</button>
 <span id=ocrmsg></span>
-<div class=hint id=ocrhint2></div>
+<div class=hint id=ocrhint2>识别结果按股票匹配: 已有持股直接改写成本/现价/持股, 新股追加一行;
+更新日期与备注自动带入(可在表格里手改)。</div>
 </div>"""
 
-HINT_H = ("持仓文件 mystock_test.csv = 唯一母表(真实持仓快照)。保存时对'持股>0且成本/现价为数字'的行"
-          "自动重算 市值=现价×持股 / 盈亏=(现价-成本)×持股 / 盈亏比。"
+HINT_H = ("持仓文件 mystock_test.csv = 唯一母表(真实持仓快照)。界面只维护 股票名称/成本/现价/持股"
+          "四项(券商与代码隐藏保留, 分发文件格式不变), 市值=现价×持股 / 盈亏=(现价-成本)×持股 / "
+          "盈亏比 由这四项自动算出, 只读不可手改。更新日期与备注可手填, 也可由截图识别自动带入。\n"
           "系统在初始化时只读各自分发文件: T 子系统读 data/ttrade/holdings.csv, "
           "量化子系统读 data/quant/holdings.csv —— 改完母表后请点【同步】按钮分发到所需子系统"
           "(或勾选'保存后自动分发到两者')。\n"
-          "截图识别: 上传券商App持仓页截图, 识别 代码/名称/成本/现价/持股/市值/盈亏 与 可用资金,"
-          "识别行以黄色高亮追加, 请核对券商/日期/备注后再保存; 识别不准的字段直接改单元格即可。")
+          "截图识别: 上传券商App持仓页截图, 按股票名称/代码匹配——已存在的行直接改写成本/现价/持股,"
+          "新股票追加一行(黄色高亮), 更新日期取截图上的日期(识别不到则用今天), 备注写'截图识别(月-日)';"
+          "识别不准的字段直接改单元格即可。")
 HINT_W = ("量化账户手动观察池(watchlist.csv): 【当前未启用(2026-10-20 撤回共振升级), "
           "填了也不会参与分配/建仓, 数据保留】原设计: 每个调仓日与智能选股合并分配资金(观察池优先); "
           "入池后等v2.2信号(趋势站上/超跌/冰点左侧)择机建仓, 退出=趋势腿破MA10; "
@@ -157,10 +244,57 @@ def _grid(headers, rows, ro_cols=()):
             ro = ' ro readonly' if i in ro_cols else ''
             tds.append(f'<td><input class="{ro.strip()}" '
                        f'{"readonly" if i in ro_cols else ""} value="{_esc(str(v))}"></td>')
-        tds.append('<td><button class="warn" '
-                   'onclick="this.closest(\'tr\').remove()">删</button></td>')
+        tds.append('<td><button class="warn" onclick="delRow(this)">删</button></td>')
         body.append("<tr>" + "".join(tds) + "</tr>")
     return (f'<table id=grid><thead><tr>{h}</tr></thead>'
+            f'<tbody>{"".join(body)}</tbody></table>')
+
+
+HOLD_DISP = ["股票名称", "成本", "现价", "持股", "市值", "盈亏", "盈亏比",
+             "更新日期", "备注"]
+
+
+def _grid_holdings(headers, rows):
+    """持仓编辑表(2026-12-14用户需求): 不再显示券商/代码(以隐藏域保留, 供子系统分发使用),
+    只列 股票名称/成本/现价/持股 + 自动计算的 市值/盈亏/盈亏比 + 更新日期/备注"""
+    idx = {h: i for i, h in enumerate(headers)}
+
+    def gv(r, k):
+        i = idx.get(k)
+        return "" if i is None or i >= len(r) else str(r[i])
+
+    ths = "".join(f"<th>{_esc(h)}</th>" for h in HOLD_DISP) + "<th></th>"
+    body = []
+    for r in rows:
+        sh, cost, px = (_num(gv(r, k)) for k in ("持股", "成本", "现价"))
+        mv = pnl = pctr = ""
+        cls = ""
+        if sh and px:
+            mv = f"{px * sh:.2f}"
+        if sh and cost and px:
+            pv = (px - cost) * sh
+            pnl = f"{pv:.2f}"
+            pctr = f"{(px / cost - 1) * 100:.2f}%"
+            cls = "up" if pv > 0 else ("down" if pv < 0 else "")
+        cells = [("hn", gv(r, "股票名称"), ""),
+                 ("hcost", gv(r, "成本"), ""),
+                 ("hpx", gv(r, "现价"), ""),
+                 ("hqty", gv(r, "持股"), ""),
+                 ("hmv calc", mv, "readonly"),
+                 ("hpnl calc " + cls, pnl, "readonly"),
+                 ("hpctr calc " + cls, pctr, "readonly"),
+                 ("hdate", gv(r, "更新日期"), ""),
+                 ("hnote", gv(r, "备注"), "")]
+        tds = []
+        for j, (c, v, extra) in enumerate(cells):
+            hid = ""
+            if j == 0:   # 券商/代码不显示, 但随行保存, 保证分发文件格式不变
+                hid = (f'<input type=hidden class=hb value="{_esc(gv(r, "券商"))}">'
+                       f'<input type=hidden class=hc value="{_esc(gv(r, "代码"))}">')
+            tds.append(f'<td>{hid}<input class="{c}" {extra} value="{_esc(v)}"></td>')
+        tds.append('<td><button class="warn" onclick="delRow(this)">删</button></td>')
+        body.append("<tr>" + "".join(tds) + "</tr>")
+    return (f'<table id=grid><thead><tr>{ths}</tr></thead>'
             f'<tbody>{"".join(body)}</tbody></table>')
 
 
@@ -211,6 +345,20 @@ def _save_csv(path, headers, rows):
         w.writerows(rows)
 
 
+def _default_broker():
+    """券商不再在界面显示: OCR新增行沿用母表里出现最多的券商值(空表则留空),
+    保证分发到子系统的格式与券商归属判断(量化剔除名单按券商)不受影响"""
+    head, rows = _read_csv(config.CSV_PATH)
+    if "券商" not in head:
+        return ""
+    i = head.index("券商")
+    cnt = {}
+    for r in rows:
+        if i < len(r) and r[i].strip():
+            cnt[r[i].strip()] = cnt.get(r[i].strip(), 0) + 1
+    return max(cnt, key=cnt.get) if cnt else ""
+
+
 def _distribute(tt=True, qt=True):
     """把母表 mystock_test.csv 按原格式分发到勾选的子系统持仓文件(各自先备份.bak)
     T模拟盘 -> data/ttrade/holdings.csv ; 量化账本 -> data/quant/holdings.csv"""
@@ -255,10 +403,11 @@ _CN_KW = ("合计", "可用", "总资产", "资金", "余额", "市值合计", "
 _COL_FIELDS = (("摊薄", "cost"), ("成本价", "cost"), ("成本", "cost"),
                ("最新价", "px"), ("现价", "px"), ("最新", "px"), ("市价", "px"),
                ("持仓数量", "qty"), ("证券数量", "qty"), ("可用数量", "qty"),
-               ("数量", "qty"), ("持仓", "qty"),
+               ("持股数量", "qty"), ("持股", "qty"), ("数量", "qty"), ("持仓", "qty"),
                ("参考市值", "mv"), ("市值", "mv"),
-               ("参考盈亏", "pnl"), ("当日盈亏", "pnl"), ("盈亏", "pnl"),
-               ("盈亏比例", "pctr"), ("比例", "pctr"))
+               # 盈亏比/比例必须排在盈亏之前, 否则"盈亏比"会被当成"盈亏"列
+               ("盈亏比例", "pctr"), ("盈亏比", "pctr"), ("比例", "pctr"),
+               ("参考盈亏", "pnl"), ("当日盈亏", "pnl"), ("盈亏", "pnl"))
 
 
 def _numf(s):
@@ -326,10 +475,36 @@ def _classify_row(tokens, colmap, colw):
                 d = abs(n["x"] - x)
                 if d < bd:
                     best, bd = f, d
-            if best and bd <= max(colw * 0.75, 60) and rec.get(best) is None:
-                rec[best] = n["v"]
-        return rec
-    # ── 无列头启发式 ──
+            if not best or bd > max(colw * 0.75, 60) or rec.get(best) is not None:
+                continue
+            if n["tag"] == "pctr" and best != "pctr":   # 带%的只认盈亏比列
+                continue
+            if best == "pctr" and n["tag"] != "pctr":
+                continue
+            if best == "qty" and n["tag"] != "int":
+                continue
+            if best == "px" and not (0 < n["v"] <= 5000):   # A股价位上限
+                continue
+            if best == "cost" and not (-5000 <= n["v"] <= 5000):  # 摊薄成本可为负
+                continue
+            rec[best] = n["v"]
+        _heur_fill(rec, nums)   # 列头没覆盖到的字段(如截图无"持股"列头)用启发式补
+        return _sanitize(rec)
+    _heur_fill(rec, nums)
+    return _sanitize(rec)
+
+
+def _sanitize(rec):
+    """现价/持股必须为正(<=0视为串位识别, 置空待人工补);
+    成本允许为负——做T摊薄后成本可能为负, 是真实数据"""
+    for f in ("px", "qty"):
+        if rec.get(f) is not None and rec[f] <= 0:
+            rec[f] = None
+    return rec
+
+
+def _heur_fill(rec, nums):
+    """无列头启发式: 按数值形态补 cost/px/qty/mv/pctr(只填还空着的字段)"""
     decs = [n for n in nums if n["tag"] == "dec"]
     ints = [n for n in nums if n["tag"] == "int"]
     pctr = [n for n in nums if n["tag"] == "pctr"]
@@ -337,12 +512,15 @@ def _classify_row(tokens, colmap, colw):
         rec["pctr"] = pctr[0]["v"]
     # 小数 token: 值大(>=1000)当市值; 其余按 x 顺序前=成本 后=现价
     big = [n for n in decs if abs(n["v"]) >= 1000]
-    small = sorted((n for n in decs if abs(n["v"]) < 1000), key=lambda n: n["x"])
+    small = sorted((n for n in decs if 0 < abs(n["v"]) < 1000), key=lambda n: n["x"])
     if big and rec["mv"] is None:
         rec["mv"] = big[0]["v"]
     if len(small) >= 2:
-        rec["cost"], rec["px"] = small[0]["v"], small[1]["v"]
-    elif len(small) == 1:
+        if rec["cost"] is None:
+            rec["cost"] = small[0]["v"]
+        if rec["px"] is None:
+            rec["px"] = small[1]["v"]
+    elif len(small) == 1 and rec["px"] is None:
         rec["px"] = small[0]["v"]
     # 整数 token: 值在合理股数区间(>=100)第一个当持股; 更大的当市值
     for n in ints:
@@ -350,12 +528,30 @@ def _classify_row(tokens, colmap, colw):
             rec["qty"] = n["v"]
         elif rec["mv"] is None and abs(n["v"]) > 2000000:
             rec["mv"] = n["v"]
-    return rec
+
+
+def _shot_date(toks, today):
+    """从截图文字里找更新日期(2026-12-10 / 12-10 / 2026年12月10日), 找不到用today"""
+    pats = (r"(20\d{2})[-/年.](\d{1,2})[-/月.](\d{1,2})",
+            r"(?<!\d)(\d{1,2})[-/月](\d{1,2})(?!\d)")
+    for t in toks:
+        s = t["t"].replace(" ", "")
+        m = re.search(pats[0], s)
+        if m:
+            y, mo, d = (int(x) for x in m.groups())
+            return f"{y:04d}-{mo:02d}-{d:02d}"
+        m = re.search(pats[1], s)
+        if m:
+            mo, d = (int(x) for x in m.groups())
+            if 1 <= mo <= 12 and 1 <= d <= 31:
+                return f"{today[:4]}-{mo:02d}-{d:02d}"
+    return today
 
 
 def _parse_shot(items, broker=""):
-    """RapidOCR结果 -> (rows[母表列], cash, warn)
-    items: RapidOCR返回 [[box, text, score], ...]"""
+    """RapidOCR结果 -> (rows[dict], cash, warn)
+    rows字段与持仓编辑表一一对应: code/name/cost/px/qty/date/note/broker
+    市值/盈亏/盈亏比由页面按 现价/成本/持股 自动算, 不采信截图数字"""
     toks = []
     for it in items:
         try:
@@ -392,9 +588,12 @@ def _parse_shot(items, broker=""):
         if _has_code(ln):
             continue
         for t in ln:
-            for k, f in _COL_FIELDS:
-                if k in t["t"] and f not in colmap:
-                    colmap[f] = t["x"]
+            best = None
+            for k, f in _COL_FIELDS:   # 取最长匹配(避免"盈亏比"被"盈亏"抢走)
+                if k in t["t"] and (best is None or len(k) > len(best[0])):
+                    best = (k, f)
+            if best and best[1] not in colmap:
+                colmap[best[1]] = t["x"]
         if len(colmap) >= 3:
             xs = sorted(colmap.values())
             gaps = [b - a for a, b in zip(xs, xs[1:]) if b > a]
@@ -403,6 +602,8 @@ def _parse_shot(items, broker=""):
             break
     rows, cash, warn = [], None, []
     today = datetime.date.today().isoformat()
+    shot_day = _shot_date(toks, today)
+    note_txt = f"截图识别({shot_day[5:]})"
     for ln in lines:
         all_t = "".join(t["t"] for t in ln)
         code = next((c for c in (_code6(t["t"]) for t in ln) if c), None)
@@ -423,15 +624,11 @@ def _parse_shot(items, broker=""):
             continue
         missing = [k for k in ("cost", "px", "qty") if rec[k] is None]
         if missing:
-            warn.append(f"{rec['code']}缺{','.join(missing)}")
-        rows.append([broker, rec["name"], rec["code"],
-                     "" if rec["mv"] is None else f'{rec["mv"]:g}',
-                     "" if rec["pnl"] is None else f'{rec["pnl"]:g}',
-                     "" if rec["pctr"] is None else f'{rec["pctr"]:g}%',
-                     "" if rec["cost"] is None else f'{rec["cost"]:g}',
-                     "" if rec["px"] is None else f'{rec["px"]:g}',
-                     "" if rec["qty"] is None else f'{rec["qty"]:g}',
-                     today, "截图识别(请人工核对)"])
+            warn.append(f"{rec['name'] or rec['code']}缺{','.join(missing)}")
+        g = lambda k: ("" if rec[k] is None else f'{rec[k]:g}')
+        rows.append({"code": rec["code"], "name": rec["name"],
+                     "cost": g("cost"), "px": g("px"), "qty": g("qty"),
+                     "date": shot_day, "note": note_txt, "broker": broker})
     if not rows:
         return [], cash, "未识别出含6位代码的持仓行; 若截图为深色主题/长图请裁剪后重试"
     return rows, cash, ("; ".join(warn[:5]) if warn else "")
@@ -442,6 +639,7 @@ class Handler(BaseHTTPRequestHandler):
         return (PAGE.replace("__TITLE__", title)
                     .replace("__TABLE__", table)
                     .replace("__HEAD__", json.dumps(head, ensure_ascii=False))
+                    .replace("__ISW__", "false" if on_h else "true")
                     .replace("__ON_H__", "on" if on_h else "")
                     .replace("__ON_W__", "" if on_h else "on")
                     .replace("__OCRBOX__", OCRBOX if on_h else "")
@@ -470,7 +668,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             head, rows = _read_csv(config.CSV_PATH)
             self._send(self._html("真实持仓编辑(mystock_test.csv)",
-                                  _grid(head, rows), head, True, HINT_H))
+                                  _grid_holdings(head, rows), head, True, HINT_H))
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -505,6 +703,12 @@ class Handler(BaseHTTPRequestHandler):
                                "table": grid})
         head, _ = _read_csv(config.CSV_PATH)
         rows = [r[:len(head)] + [""] * (len(head) - len(r)) for r in rows]
+        if "券商" in head:   # 券商列不再显示: 手工新增行自动沿用母表默认券商, 保持分发口径一致
+            bi = head.index("券商")
+            dft = _default_broker()
+            for r in rows:
+                if not r[bi].strip() and dft:
+                    r[bi] = dft
         rows = _recalc_holdings(head, rows)
         try:
             _save_csv(config.CSV_PATH, head, rows)
@@ -520,7 +724,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _do_ocr(self, payload):
         img_b64 = payload.get("img") or ""
-        broker = str(payload.get("broker") or "").strip()
+        broker = str(payload.get("broker") or "").strip() or _default_broker()
         try:
             import numpy as np
             data = base64.b64decode(img_b64)

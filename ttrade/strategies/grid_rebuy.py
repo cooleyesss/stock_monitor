@@ -21,9 +21,10 @@ class GridRebuy(Strategy):
         if not _allowed(ctx):
             return []
         leg, per = ctx.leg, self._per(ctx)
+        grid_k = leg.get("grid_k", config.V3_GRID_K)   # 兼容旧腿(无grid_k默认三档)
         out = []
-        for gi, k in enumerate(config.V3_GRID_K):
-            if leg["fills"][gi] or leg["qty"] <= 0:
+        for gi, k in enumerate(grid_k):
+            if gi >= len(leg["fills"]) or leg["fills"][gi] or leg["qty"] <= 0:
                 continue
             target = leg["sell_price"] - k * ctx.env["sprd"]
             if ctx.p <= target:
@@ -35,18 +36,23 @@ class GridRebuy(Strategy):
     @staticmethod
     def _per(ctx):
         leg = ctx.leg
-        return max(base.std_lot(leg["qty0"] // 3), config.LOT_MIN) \
-            if leg["qty0"] >= 300 else leg["qty0"]
+        n = leg.get("grid_n", 3)                       # 小仓位半仓单档 n=1, 大仓位 n=3
+        if n <= 1:
+            return max(base.std_lot(leg["qty0"]), config.LOT_MIN)   # 单档一次接回全部
+        return max(base.std_lot(leg["qty0"] // n), config.LOT_MIN) \
+            if leg["qty0"] >= n * config.LOT_MIN else leg["qty0"]
 
     def execute(self, ctx, actions):
         if not actions or not _allowed(ctx):
             return
         leg, per = ctx.leg, self._per(ctx)
+        grid_k = leg.get("grid_k", config.V3_GRID_K)
         for a in actions:
             gi = a.extra["gi"]
-            if leg["fills"][gi] or leg["qty"] <= 0:      # 逐档复核(前档成交后状态已变)
+            if gi >= len(grid_k) or gi >= len(leg["fills"]) \
+                    or leg["fills"][gi] or leg["qty"] <= 0:
                 continue
-            target = leg["sell_price"] - config.V3_GRID_K[gi] * ctx.env["sprd"]
+            target = leg["sell_price"] - grid_k[gi] * ctx.env["sprd"]
             if ctx.p > target:
                 continue
             want = min(per, leg["qty"])

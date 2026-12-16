@@ -7,6 +7,7 @@ import time
 import requests
 import config_common as config
 from common import notify
+from common import market_store
 
 MACD_CACHE = {}   # code -> (时间戳, {macd:{...}, rsi, prsi, rsi6, prsi6})  兼容旧名
 _LAST_KREQ = [0.0]   # K线请求节流时间戳
@@ -30,16 +31,51 @@ def secid(code):
     return ("1." if code[0] in "56" else "0.") + code
 
 
+def _quotes_local(codes):
+    """本地快照命中的部分(接口数据已落盘, 取数优先本地)"""
+    try:
+        snap = market_store.load("quotes")
+    except Exception:
+        return {}
+    return {c: snap[c] for c in codes if isinstance(snap.get(c), dict)}
+
+
 def fetch_quotes(codes):
     """批量拉取实时行情(价格/涨跌幅/量比/行情时间戳)
     返回 {code: {name,price,pct,vr,ts}}
-    降级链: 东财push2 ulist -> 新浪hq.sinajs.cn批量; 东财多节点轮询 + 熔断"""
+    取数顺序: 本地快照优先 -> 东财push2 -> 新浪; 接口只补缺失/过期数据
+    - 盘中: 快照在 LIVE_TTL 内且全覆盖则直接用, 过期才全量刷新价格
+    - 非盘中: 当日快照命中即返回, 只补缺失代码, 不再重复回源
+    - 历史日: 不适用(本函数只取实时), 由各业务按日缓存自行处理"""
+    _check_em_recover_flag()      # 外部自检发现东财恢复时, 立即重置熔断切回东财
     if not codes:
         return {}
+    codes = [str(c) for c in codes]
+    local = _quotes_local(codes)
+    if len(local) == len(codes) and market_store.fresh("quotes"):
+        return local
+    # 增量口径: 非盘中只补缺失; 盘中需刷新价格, 全量回源
+    fetch_codes = codes if market_store.is_trading_time() else \
+        [c for c in codes if c not in local]
+    if not fetch_codes:
+        return local
+
+    def _finish(remote):
+        """合并本地 + 远端并落盘, 返回全量结果"""
+        remote = remote or {}
+        if remote:
+            try:
+                market_store.merge("quotes", remote)
+            except Exception:
+                pass
+        out = dict(local)
+        out.update(remote)
+        return out
+
     # ===== 东财 push2 =====
     if time.time() >= _QUOTE_STATE[1]:
         params = {
-            "secids": ",".join(secid(c) for c in codes),
+            "secids": ",".join(secid(c) for c in fetch_codes),
             "fields": "f2,f3,f10,f12,f14,f124",
             "fltt": 2,
         }
@@ -68,7 +104,7 @@ def fetch_quotes(codes):
                 if quotes:
                     _QUOTE_STATE[0] = 0
                     _mark_success()
-                    return quotes
+                    return _finish(quotes)
             except Exception as e:
                 last_err = e
                 time.sleep(1)
@@ -80,20 +116,58 @@ def fetch_quotes(codes):
 
     # ===== 新浪 hq.sinajs.cn =====
     try:
-        qs = _fetch_quotes_sina(codes)
+        qs = _fetch_quotes_sina(fetch_codes)
         if qs:
             _mark_success()
-            return qs
+            return _finish(qs)
     except Exception as e:
         last_err = RuntimeError(f"新浪实时行情也失败: {e}")
-    # 全链失败: 先查3分钟硬窗
+    # 全链失败: 先查3分钟硬窗; 本地有快照则本地兜底, 不中断调用方
     _check_global_failure_window()
+    if local:
+        return local
     raise last_err if 'last_err' in dir() and last_err else RuntimeError("所有行情节点均失败")
+
+
+def _market_open_minutes(now=None):
+    """当日已开市分钟(A股 9:30-11:30 / 13:00-15:00, 午休定格120); 非盘中返回0"""
+    now = now or datetime.datetime.now()
+    t, d = now.time(), now.date()
+    if t < datetime.time(9, 30):
+        return 0
+    if t < datetime.time(11, 30):
+        return int((now - datetime.datetime.combine(d, datetime.time(9, 30))).total_seconds() // 60)
+    if t < datetime.time(13, 0):
+        return 120
+    if t < datetime.time(15, 0):
+        return 120 + int((now - datetime.datetime.combine(d, datetime.time(13, 0))).total_seconds() // 60)
+    return 240
+
+
+def _calc_vr_from_vol(code, today_vol):
+    """东财 f10 量比缺失时的兜底: 用今日成交量(股) + 过去5日K线均量(手) 推算量比.
+    日K vol 单位为手, 实时量单位为股, 故 today_vol/100 对齐口径; 任一缺失返回 None."""
+    try:
+        om = _market_open_minutes()
+        if om <= 0 or not isinstance(today_vol, (int, float)) or today_vol <= 0:
+            return None
+        bars = fetch_kline_bars_cached(code, klt=101, lmt=7) or []
+        if len(bars) < 6:
+            return None
+        prev = bars[:-1]                       # 排除今日形成中 bar
+        v5 = sum((b.get("vol") or 0) for b in prev[-5:]) / 5.0
+        if v5 <= 0:
+            return None
+        vr = (float(today_vol) / 100.0 / om) / (v5 / 240.0)
+        return round(vr, 2) if vr > 0 else None
+    except Exception:
+        return None
 
 
 def _fetch_quotes_sina(codes):
     """新浪实时行情兜底(东财全部节点故障时): hq.sinajs.cn批量(必须带Referer头, GBK)
-    无量比字段(vr=None由调用方按东财停牌口径处理); 涨跌幅按昨收推算; ts转epoch对齐f124
+    新浪无原生量比, 用 f[8] 今日成交量(股) + 过去5日K线均量 自算 vr 兜底;
+    涨跌幅按昨收推算; ts转epoch对齐f124
     代码映射与腾讯同构(999999->sh000001); 返回 {code: {name,price,pct,vr,ts}}"""
     pairs = [(c, _tx_code(c)) for c in codes]
     pairs = [(c, s) for c, s in pairs if s]
@@ -118,9 +192,10 @@ def _fetch_quotes_sina(codes):
                 if price <= 0 or prev <= 0:             # 停牌/无数据
                     continue
                 ts = int(time.mktime(time.strptime(f"{f[30]} {f[31]}", "%Y-%m-%d %H:%M:%S")))
+                today_vol = int(f[8]) if len(f) > 8 and (f[8] or "").isdigit() else 0
                 out[code] = {"name": f[0], "price": price,
                              "pct": round((price / prev - 1) * 100, 2),
-                             "vr": None, "ts": ts}
+                             "vr": _calc_vr_from_vol(code, today_vol), "ts": ts}
             except (IndexError, ValueError, KeyError):
                 continue
     if not out:
@@ -136,11 +211,37 @@ def fetch_kline_closes(code, klt=None, lmt=120):
 
 
 _EM_STATE = [0, 0.0]   # [东财K线连续失败次数, 熔断截止时间戳]
+TX_MKLINE_MAX = 640    # 腾讯分钟K单次返回上限(实测>640会截到320, 640可拿满)
 _TX_STATE = [0, 0.0]   # [腾讯K线连续失败次数, 熔断截止时间戳]
 _SINA_STATE = [0, 0.0] # [新浪K线连续失败次数, 熔断截止时间戳]
 _BS_STATE = [0, 0.0]   # [baostock连续失败次数, 熔断截止时间戳]
 _QUOTE_STATE = [0, 0.0] # [东财实时行情连续失败次数, 熔断截止时间戳]
 _GLOBAL_LAST_OK = [time.time()]   # 上一次任意K线或行情源成功时间戳, 用于3分钟硬窗判定
+
+# 外部自检(em_health_check.py)探到东财恢复时写此flag; 主进程见到新鲜flag立即重置东财熔断,
+# 实现"恢复即秒级切回", 不必等冷却到期(EM_DOWN_SEC=900s)或下次请求探活
+_EM_RECOVER_FLAG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                "data", "em_recovered.flag")
+_EM_RECOVER_FLAG_TTL = 300        # flag有效期(秒), 防陈旧flag误触发
+
+
+def _check_em_recover_flag():
+    """消费 em_health_check 写的恢复flag: 新鲜则重置东财K线/实时熔断并删flag, 下次请求直切东财"""
+    try:
+        if not os.path.exists(_EM_RECOVER_FLAG):
+            return
+        if time.time() - os.path.getmtime(_EM_RECOVER_FLAG) > _EM_RECOVER_FLAG_TTL:
+            os.remove(_EM_RECOVER_FLAG)
+            return
+        _EM_STATE[0] = 0
+        _EM_STATE[1] = 0.0
+        _QUOTE_STATE[0] = 0
+        _QUOTE_STATE[1] = 0.0
+        os.remove(_EM_RECOVER_FLAG)
+        print("[行情] 检到东财恢复flag, 已重置东财熔断, 下次请求切回东财源")
+    except Exception:
+        pass
+
 
 try:
     import baostock as _bs_lib
@@ -305,11 +406,14 @@ def _fetch_kline_bars_baostock(code, klt, lmt):
     try:
         if lg.error_code != "0":
             raise RuntimeError(f"baostock登录失败: {lg.error_msg}")
-        # 拉取窗口 = max(20天*48根=960, lmt), 日线只需要lmt
-        from datetime import datetime, timedelta
-        today = datetime.now()
-        back = 30 if freq == "d" else 10   # 日线30天, 分钟K10天窗口(覆盖lmt)
-        start = (today - timedelta(days=back)).strftime("%Y-%m-%d")
+        # 拉取窗口按需求根数反推(2026-12-13): 原固定10天只能覆盖~480根, 长历史被截断
+        today = datetime.datetime.now()
+        if freq == "d":
+            back = min(max(int(int(lmt) * 1.7) + 10, 30), 2000)
+        else:
+            per_day = max(240 // int(freq), 1)          # 每日bar数(5分钟=48)
+            back = min(max(int(int(lmt) / per_day * 1.7) + 10, 10), 800)
+        start = (today - datetime.timedelta(days=back)).strftime("%Y-%m-%d")
         end = today.strftime("%Y-%m-%d")
         # baostock: 日线 time 字段叫 date, 分钟K叫 time, 必须分别声明
         time_col = "date" if freq == "d" else "time"
@@ -404,10 +508,24 @@ def _fetch_kline_bars_sina(code, klt, lmt):
 def _fetch_kline_raw(code, klt, lmt, beg=None):
     """真实网络拉取, 四级降级链 + 每级熔断 + 全局3分钟硬窗
     链: 东财push2his -> 腾讯(fqkline日K / mkline分钟K) -> 新浪json_v2 -> baostock
+    长历史分钟K(>640根): 先走baostock(腾讯分钟K单次上限640, 东财kline接口被WAF拒连时无解)
     每级独立熔断: EM/TX/SINA/BS 各自维护 fail_count + cut_off
     全局窗口: 所有源在GLOBAL_FAIL_WINDOW_SEC秒内无任何一次成功 -> 抛错终止
     注意: 板块指数90.BKxxxx 腾讯/新浪/baostock均无对应, 东财熔断时只能失败
     beg: 仅日K增量使用(东财按区间取数); 腾讯/新浪/baostock不支持区间"""
+    _check_em_recover_flag()      # 外部自检发现东财恢复时, 立即重置熔断切回东财
+    # ===== 0. 长历史分钟K(2026-12-13): 腾讯分钟K上限640根, 超过时baostock可给全历史 =====
+    if str(klt) in ("1", "5", "15", "30", "60") and int(lmt) > TX_MKLINE_MAX \
+            and time.time() >= _BS_STATE[1]:
+        try:
+            bars = _fetch_kline_bars_baostock(code, klt, lmt)
+            if len(bars) >= min(int(lmt), 240):
+                _BS_STATE[0] = 0
+                _mark_success()
+                return bars
+        except Exception as e:
+            print(f"[行情] baostock长历史K线失败({e}), 回退常规链")
+
     # ===== 1. 东财 =====
     if time.time() >= _EM_STATE[1]:
         rounds = 1 if _EM_STATE[0] >= config.EM_FAIL_BREAK else config.KLINE_RETRY
@@ -1310,6 +1428,8 @@ def fetch_zt_pool(day):
 
 
 _POOL_URL = {"zt": "getTopicZTPool", "zb": "getTopicZBPool", "dt": "getTopicDTPool"}
+# 跌停池不支持 fbt 排序(实测返回空池), 按封单额取全量
+_POOL_SORT = {"zt": "fbt:asc", "zb": "fbt:asc", "dt": "fund:asc"}
 _POOL_ROWS_FILE = os.path.join(config.CACHE_DIR, "pool_rows_cache.json")
 
 
@@ -1330,17 +1450,21 @@ def fetch_pool_rows(kind, day):
         r = requests.get("http://push2ex.eastmoney.com/" + _POOL_URL[kind],
                          params={"ut": "7eea3edcaed734bea9cbfc24409ed989",
                                  "dpt": "wz.ztzt", "Pageindex": 0, "pagesize": 1000,
-                                 "sort": "fbt:asc", "date": d},
+                                 "sort": _POOL_SORT.get(kind, "fbt:asc"), "date": d},
                          timeout=15, headers={"User-Agent": "Mozilla/5.0"})
         pool = ((r.json().get("data") or {}).get("pool")) or []
     except Exception:
         return cache.get(key, [])
     rows = [dict(x, c=str(x.get("c"))) for x in pool if x.get("c")]
-    if rows and d != today:
+    if rows:
+        # 当日也落盘: 盘中每次仍重拉取最新, 但接口失败/非盘中时可本地兜底
         cache[key] = rows
         try:
             os.makedirs(config.CACHE_DIR, exist_ok=True)
-            json.dump(cache, open(_POOL_ROWS_FILE, "w", encoding="utf-8"), ensure_ascii=False)
+            tmp = _POOL_ROWS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cache, f, ensure_ascii=False)
+            os.replace(tmp, _POOL_ROWS_FILE)
         except Exception:
             pass
     return rows
@@ -1373,11 +1497,15 @@ def fetch_zt_pool_rows(day):
              "fbt": x.get("fbt"), "amount": x.get("amount"), "fund": x.get("fund"),
              "zbc": x.get("zbc") or 0, "hybk": x.get("hybk")}
             for x in pool if x.get("c")]
-    if rows and d != today:
+    if rows:
+        # 当日也落盘: 盘中每次仍重拉取最新, 但接口失败/非盘中时可本地兜底
         cache[d] = rows
         try:
             os.makedirs(config.CACHE_DIR, exist_ok=True)
-            json.dump(cache, open(_ZT_ROWS_FILE, "w", encoding="utf-8"), ensure_ascii=False)
+            tmp = _ZT_ROWS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cache, f, ensure_ascii=False)
+            os.replace(tmp, _ZT_ROWS_FILE)
         except Exception:
             pass
     return rows

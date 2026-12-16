@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """模拟盘账户: 成交/做T台账/估值/收盘报告数据(费用模型在common.fees)"""
 import datetime
+import html as _html_mod
 from ttrade import config_ttrade as config
 from common import textparse
 from ttrade import state as tstate
@@ -127,12 +128,13 @@ def basis_cost(pos):
     return pos.get("orig_cost") or pos.get("cost") or 0.0
 
 
-def t_leg_pairs(trades, px):
+def t_leg_pairs(trades, px, with_detail=False):
     """今日T腿配对(2026-11-03用户需求): 隔日T(strat=v3隔日T且带昨买价yday_buy, 兼容旧v2标签)
     独立配对"昨买→今卖"; 其余按当日FIFO。
-    返回 (info, rows):
+    返回 (info, rows) / (info, rows, details):
       info: {id(成交记录): {"bp":[买价], "sp":[卖价]}} 每笔成交的配对价(可能多对)
-      rows: [(名称, 类型, 买价, 卖价, 股数, 盈亏, 状态)] 状态附原因说明
+      rows: [(名称, 类型, 买价, 卖价, 股数, 盈亏, 状态, 时间)] 状态附原因说明
+      details: 与rows一一对应的逐腿成交 [(成交记录, 该腿股数), ...], 供合并表的"下钻"行展示
     买/卖价已格式化(无该侧为'—'), 未平腿按最新价px浮动估值"""
     carry, rest = [], []
     for t in trades:
@@ -140,7 +142,7 @@ def t_leg_pairs(trades, px):
             continue
         (carry if (t.get("strat") in ("v3隔日T", "v2隔日T") and t.get("yday_buy"))
          else rest).append(t)
-    info, rows = {}, []
+    info, rows, details = {}, [], []
 
     def _acc(t, key, val):
         info.setdefault(id(t), {"bp": [], "sp": []})[key].append(val)
@@ -150,6 +152,7 @@ def t_leg_pairs(trades, px):
         rows.append((t["name"], "隔日T", fmt_price(t["yday_buy"]),
                      fmt_price(t["price"]), t["qty"], round(pnl, 2),
                      "已闭合(隔日T: 昨低吸→今开盘卖出)", t["time"][:5]))
+        details.append([(t, t["qty"])])
         _acc(t, "bp", fmt_price(t["yday_buy"]))
         _acc(t, "sp", fmt_price(t["price"]))
 
@@ -170,6 +173,7 @@ def t_leg_pairs(trades, px):
                          fmt_price(buy_leg["price"]), fmt_price(sell_leg["price"]),
                          m, round(pnl, 2), "已闭合(当日反向腿FIFO对冲平仓)",
                          sell_leg["t"]["time"][:5]))
+            details.append([(buy_leg["t"], m), (sell_leg["t"], m)])
             _acc(buy_leg["t"], "bp", fmt_price(buy_leg["price"]))
             _acc(buy_leg["t"], "sp", fmt_price(sell_leg["price"]))
             _acc(sell_leg["t"], "bp", fmt_price(buy_leg["price"]))
@@ -190,6 +194,7 @@ def t_leg_pairs(trades, px):
                              round(pnl, 2),
                              "未平(T仓): 只买未卖, 等高抛止盈, 按最新价浮动",
                              leg["t"]["time"][:5]))
+                details.append([(leg["t"], leg["qty"])])
                 _acc(leg["t"], "bp", fmt_price(leg["price"]))
             else:
                 pnl = leg["qty"] * (leg["price"] - last) - leg["fps"] * leg["qty"]
@@ -197,13 +202,71 @@ def t_leg_pairs(trades, px):
                              fmt_price(leg["price"]), leg["qty"], round(pnl, 2),
                              "未回补: 只卖未买, 等低吸回补(14:45收盘兜底), 按最新价浮动",
                              leg["t"]["time"][:5]))
+                details.append([(leg["t"], leg["qty"])])
                 _acc(leg["t"], "sp", fmt_price(leg["price"]))
-    return info, rows
+    return (info, rows, details) if with_detail else (info, rows)
 
 
 def t_leg_details(trades, px):
     """今日T腿配对明细: 见t_leg_pairs; 返回rows供报告表格展示"""
     return t_leg_pairs(trades, px)[1]
+
+
+def leg_state_short(stt):
+    """T腿状态 -> 图标短标记(2026-12-11用户需求: 长说明逐行重复, 改图标并在表尾统一解释一次)"""
+    s = (stt or "").strip()
+    if s.startswith("已闭合"):
+        return "✅已闭合"
+    if s.startswith("未回补"):
+        return "⏳未回补"
+    if s.startswith("未平"):
+        return "📦未平T仓"
+    return s
+
+
+LEG_STATE_LEGEND = ("✅已闭合=配对平仓 · ⏳未回补=只卖未买(14:45兜底) · "
+                    "📦未平T仓=只买未卖(等高抛止盈)")
+
+LEG_COLS = ["股票", "类型", "买价", "卖价", "股数", "盈亏", "状态"]
+
+
+def leg_detail_text(items):
+    """T腿下钻文本(2026-12-14用户需求): 把一条配对腿涉及的成交还原为
+    "时间 方向股数@价 (持仓变化)", 多条腿用箭头连接, 供合并表的下钻子行展示"""
+    out = []
+    for t, qty in sorted(items or [], key=lambda x: x[0].get("time") or ""):
+        sd = {"buy": "买入", "sell": "卖出"}.get(
+            t.get("side"), t.get("side_txt") or t.get("side"))
+        sb, sa = t.get("shares_before"), t.get("shares_after")
+        pos = f" ({sb}→{sa})" if sb is not None and sa is not None else ""
+        out.append(f"{t['time'][:5]} {sd}{qty}股@{fmt_price(t['price'])}{pos}")
+    return " → ".join(out)
+
+
+def leg_merged_table(rows):
+    """做T单表(2026-12-14用户需求): 以T腿配对表为主表, 逐笔成交时间/方向/股数/持仓变化
+    作为该行的下钻子行; 不再另设"个股分组小表", 同一信息只出现一次
+    rows: [(股票, 类型, 买价, 卖价, 股数, 盈亏, 状态, 下钻文本)] 盈亏/状态需已着色"""
+    num_cols = {2, 3, 4, 5}
+    ths = "".join(
+        (f"<th class='num' style='text-align:right;'>{h}</th>" if j in num_cols
+         else f"<th>{h}</th>") for j, h in enumerate(LEG_COLS))
+    trs = []
+    for nm, tg, bp, sp, qy, pn, stt, det in rows:
+        cells = [nm, tg, bp, sp, str(qy), pn, stt]
+        tds = "".join(
+            (f"<td class='num' style='text-align:right;'>{c}</td>" if j in num_cols
+             else f"<td>{c}</td>") for j, c in enumerate(cells))
+        trs.append(f"<tr>{tds}</tr>")
+        if det:
+            trs.append(f"<tr><td colspan='7' style='color:#8a8f99;font-size:12px;"
+                       f"padding:2px 8px 6px 16px;'>↳ {det}</td></tr>")
+    if not trs:
+        trs.append(f"<tr><td colspan='7' style='color:#8a8f99;font-size:12px;'>"
+                   f"今日无T腿</td></tr>")
+    return (f"<table class='np-tb'><thead><tr>{ths}</tr></thead>"
+            f"<tbody>{''.join(trs)}</tbody></table>")
+
 
 
 def lot_of(state, code, shares, t_qty=None):
@@ -394,8 +457,8 @@ def today_t_summary(state):
 
 
 def today_t_summary_html(state):
-    """盘中微信推送尾部: 今日做T总览(总分: 个股合计+逐笔成交), 与日报同口径
-    (2026-11-12用户需求: 原4列汇总表信息量不足, 改为日报同款总分总览)"""
+    """盘中微信推送尾部: 今日做T总览(2026-12-14用户需求: 个股小表与腿明细表合并成一张表,
+    以腿配对表为主, 逐笔操作时间作为其下钻子行)"""
     trades = state["today_trades"]
     px = dict(state.get("last_prices") or {})
     grp_order = []
@@ -411,65 +474,45 @@ def today_t_summary_html(state):
                        for c, q in quotes.fetch_quotes(grp_order).items()})
         except Exception:
             pass
-    leg_info, _ = t_leg_pairs(trades, px)
-    names = {t["code"]: t["name"] for t in trades}   # 清仓后positions已无此股
-    # 个股合计(总) + 逐笔成交(分) —— 与 build_eod_summary 的日报总览完全同口径
-    t_map, realized_today, floating_today = {}, 0.0, 0.0
-    for c in grp_order:
-        led = state["today_ledger"].get(c) or {}
-        price = px.get(c) or state.get("last_prices", {}).get(c, 0)
-        if led.get("bq") or led.get("sq"):   # T台账口径的盈亏
-            rz, fl = t_pnl_detail(led, price)
-            net = led.get("bq", 0) - led.get("sq", 0)
-            extra = f"{'多买' if net > 0 else '多卖'}{abs(net)}股未回补" if net else ""
-            pn = t_pnl(led, price)
-        else:   # 手动同步等非T成交(如清仓): 无T盈亏, 仅列逐笔明细
-            rz = fl = pn = 0.0
-            extra = "手动同步成交(不计入T台账)"
-        realized_today += rz
-        floating_today += fl
-        t_map[c] = (state["positions"].get(c, {}).get("name")
-                    or names.get(c) or c, rz, fl, pn, extra)
+    leg_info, leg_rows, leg_details = t_leg_pairs(trades, px, with_detail=True)
+    # 汇总与主表同口径(逐腿已扣双边费用), 不再走台账 t_pnl 的第二套数字
+    realized_today = floating_today = 0.0
+    rows = []
+    for (nm, tg, bp, sp, qy, pn, stt, _tm), det in zip(leg_rows, leg_details):
+        if stt.startswith("已闭合"):
+            realized_today += pn
+        else:
+            floating_today += pn
+        rows.append((nm, tg, bp, sp, qy,
+                     notify.colored(notify.bold(fmt_pnl(pn)), notify.pnl_color(pn)),
+                     notify.colored(leg_state_short(stt), config.C_GRAY),
+                     leg_detail_text(det)))
+    for t in trades:   # 非T成交(止损清仓/手动同步): 不成腿但需在表内可见
+        if t.get("side") in ("buy", "sell"):
+            continue
+        side = t.get("side") or ""
+        rows.append((t["name"], t.get("side_txt") or SIDE_LABEL.get(side, side),
+                     fmt_price(t["price"]) if "buy" in side else "—",
+                     fmt_price(t["price"]) if "buy" not in side else "—",
+                     t["qty"], notify.colored("—", config.C_GRAY),
+                     notify.colored("非T成交", config.C_GRAY),
+                     leg_detail_text([(t, t["qty"])])))
     fee_today = state.get("today_fee", 0)
-    net_today = realized_today + floating_today - fee_today
+    net_today = realized_today + floating_today
 
-    H = [notify.sec(f"📊 今日做T总览 ({len(trades)}笔, 总分)")]
-    if not grp_order:
+    H = [notify.sec(f"📊 今日做T总览 ({len(trades)}笔)")]
+    if not trades:
         H.append(notify.colored("今日无做T交易", config.C_GRAY))
-    for c in grp_order:
-        nm, rz, fl2, pn, ex = t_map[c]
-        head = (f"<b>{nm}</b>　已回补T"
-                f"{notify.colored(fmt_pnl(rz), notify.pnl_color(rz))} · "
-                f"未回补浮动{notify.colored(fmt_pnl(fl2), notify.pnl_color(fl2))} · "
-                f"合计{notify.colored(notify.bold(fmt_pnl(pn)), notify.pnl_color(pn))}"
-                + (notify.colored(f" ({ex})", config.C_GRAY) if ex else ""))
-        H.append(f'<div style="margin:8px 0 2px;font-size:13px;">{head}</div>')
-        rows = []
-        for t in [x for x in trades if x["code"] == c]:
-            sd = notify.colored(notify.bold(
-                {"buy": "买入", "sell": "卖出"}.get(
-                    t["side"], t.get("side_txt") or t["side"])),
-                config.C_GREEN if t["side"] in ("sell", "stop_clear",
-                                                "stop_t", "manual_sell")
-                else config.C_RED)
-            inf = leg_info.get(id(t))
-            if inf:
-                bp = "/".join(inf["bp"]) or "—"
-                sp = "/".join(inf["sp"]) or "—"
-            else:   # 非T腿成交(止损/手动同步): 显示自身成交价
-                bp = fmt_price(t["price"]) if t["side"] == "buy" else "—"
-                sp = fmt_price(t["price"]) if t["side"] != "buy" else "—"
-            rows.append([t["time"][:5], sd, str(t["qty"]), bp, sp,
-                         f"{t.get('shares_before', '?')}→{t.get('shares_after', '?')}",
-                         notify.colored(t.get("strat") or "", config.C_GRAY)])
-        H.append(notify.table(
-            ["时间", "方向", "股数", "买价", "卖价", "持仓变化", "T类"], rows))
-    H.append(notify.table(
-        ["已回补T合计", "未回补浮动", "费用", "今日净盈亏"],
-        [[notify.colored(fmt_pnl(realized_today), notify.pnl_color(realized_today)),
-          notify.colored(fmt_pnl(floating_today), notify.pnl_color(floating_today)),
-          fmt_amt(fee_today),
-          notify.colored(notify.bold(fmt_pnl(net_today)), notify.pnl_color(net_today))]]))
+        return "".join(H)
+    H.append(leg_merged_table(rows))
+    H.append(notify.colored(LEG_STATE_LEGEND, config.C_GRAY))
+    H.append(f'<div style="font-size:13px;margin-top:2px;">合计: 已回补T'
+             f'{notify.colored(fmt_pnl(realized_today), notify.pnl_color(realized_today))}'
+             f' · 未回补浮动'
+             f'{notify.colored(fmt_pnl(floating_today), notify.pnl_color(floating_today))}'
+             f' · 费用{fmt_amt(fee_today)}(已扣) · 今日净盈亏'
+             f'{notify.colored(notify.bold(fmt_pnl(net_today)), notify.pnl_color(net_today))}'
+             f'</div>')
     return "".join(H)
 
 
@@ -520,24 +563,8 @@ def build_eod_summary(state, prices, now):
     trades = state["today_trades"]
 
     # ---- 数据收集(plain与html共用) ----
-    gross_today = realized_today = floating_today = 0.0
-    t_rows = []       # (名称, 已回补T, 未回补浮动, 合计, 未回补说明)
-    t_map = {}        # code -> 同上行(总分结构用)
-    for code, led in state["today_ledger"].items():
-        if led["bq"] == 0 and led["sq"] == 0:
-            continue
-        price = prices.get(code, state.get("last_prices", {}).get(code, 0))
-        pnl = t_pnl(led, price)
-        realized, floating = t_pnl_detail(led, price)
-        gross_today += pnl
-        realized_today += realized
-        floating_today += floating
-        net = led["bq"] - led["sq"]
-        extra = f"{'多买' if net > 0 else '多卖'}{abs(net)}股未回补" if net else ""
-        name = state["positions"].get(code, {}).get("name", code)
-        t_rows.append((name, realized, floating, pnl, extra))
-        t_map[code] = t_rows[-1]
-    # 个股分组顺序(总分): 按首笔成交先后; 台账有活动但无成交的股附后
+    # 2026-12-14用户需求: 汇总口径统一取T腿配对表(见下方leg_rows), 不再用台账t_pnl做第二套数字,
+    # 否则同一笔T在"个股小表"和"腿明细表"里显示不一致
     grp_order = []
     for t in trades:
         if t["code"] not in grp_order:
@@ -547,7 +574,6 @@ def build_eod_summary(state, prices, now):
         if (led["bq"] or led["sq"]) and c not in grp_order:
             grp_order.append(c)
     fee_today = state["today_fee"]
-    net_today = gross_today - fee_today
 
     a = state.get("today_ai", {})
     ai_line = ""
@@ -628,7 +654,33 @@ def build_eod_summary(state, prices, now):
         st[k]["floating"] += o["qty"] * diff - o["fps"] * o["qty"]
 
     # 今日T腿配对明细(2026-11-03用户需求: 每笔T买卖价+持仓变化)
-    leg_info, leg_rows = t_leg_pairs(trades, lp_all)
+    # 2026-12-14: 同时取下钻明细, 逐笔成交(时间/方向/股数/持仓变化)并入同一张表
+    leg_info, leg_rows, leg_details = t_leg_pairs(trades, lp_all, with_detail=True)
+
+    # 汇总口径 = T腿配对表(逐腿已扣双边费用), 与表格逐行可核对
+    realized_today = floating_today = 0.0
+    for (nm, tg, bp, sp, qy, pn, stt, _tm) in leg_rows:
+        if stt.startswith("已闭合"):
+            realized_today += pn
+        else:
+            floating_today += pn
+    gross_today = realized_today + floating_today
+    net_today = gross_today            # 腿盈亏已扣费用, 不再二次扣减
+
+    # 做T单表行: T腿配对行 + 非T成交(止损清仓/手动同步, 不成腿)补行
+    t_rows = []
+    for (nm, tg, bp, sp, qy, pn, stt, _tm), det in zip(leg_rows, leg_details):
+        t_rows.append((nm, tg, bp, sp, qy, pn, leg_state_short(stt),
+                       leg_detail_text(det)))
+    for t in trades:
+        if t.get("side") in ("buy", "sell"):
+            continue
+        side = t.get("side") or ""
+        t_rows.append((t["name"], t.get("side_txt") or SIDE_LABEL.get(side, side),
+                       fmt_price(t["price"]) if "buy" in side else "—",
+                       fmt_price(t["price"]) if "buy" not in side else "—",
+                       t["qty"], None, "非T成交",
+                       leg_detail_text([(t, t["qty"])])))
 
     def _st_active(s):
         return bool(s["trig"] or s["pair"] or s["exec"]
@@ -637,34 +689,19 @@ def build_eod_summary(state, prices, now):
     # ---- 纯文本版(日志/控制台) ----
     rev_d, rev_p, rev_h = _review_section()
     P = []
-    P.append(f"── 今日做T总览 ({len(trades)}笔, 总分) ──")
-    if not grp_order:
+    P.append(f"── 今日做T总览 ({len(trades)}笔) ──")
+    if not trades:
         P.append("今日无做T交易")
-    for c in grp_order:
-        nm, rz, fl2, pn, ex = t_map[c]
-        P.append(f"{_w(nm, 9)}已回补T{fmt_pnl(rz)}  未回补浮动{fmt_pnl(fl2)}  "
-                 f"小计{fmt_pnl(pn)}元" + (f"  ({ex})" if ex else ""))
-        for t in [x for x in trades if x["code"] == c]:
-            side_txt = t.get("side_txt") or SIDE_LABEL.get(t["side"], t["side"])
-            sd = {"buy": "买入", "sell": "卖出"}.get(t["side"], side_txt)
-            inf = leg_info.get(id(t))
-            if inf:
-                bp, sp = "/".join(inf["bp"]) or "—", "/".join(inf["sp"]) or "—"
-            else:   # 非T腿成交(止损/手动同步): 显示自身成交价
-                bp = fmt_price(t["price"]) if t["side"] == "buy" else "—"
-                sp = fmt_price(t["price"]) if t["side"] != "buy" else "—"
-            P.append(f"    {t['time'][:5]} {sd}{t['qty']}股 买{bp}→卖{sp} "
-                     f"持仓{t.get('shares_before', '?')}→{t.get('shares_after', '?')}"
-                     + (f" [{t['strat']}]" if t.get("strat") else ""))
-    P.append(f"汇总: 已回补T{fmt_pnl(realized_today)} | 未回补浮动: "
-             f"{fmt_pnl(floating_today)}元 | 费用: {fmt_amt(fee_today)}元 | "
-             f"今日净盈亏: {fmt_pnl(net_today)}元")
-    # T腿配对明细并入总览(2026-12-02用户需求: 独立标题不保留)
-    if leg_rows:
-        for nm, tg, bp, sp, qy, pn, stt, _tm in leg_rows:
-            P.append(f"{nm} [{tg}] 买{bp} 卖{sp} {qy}股 {fmt_pnl(pn)}元 ({stt})")
-    else:
-        P.append("无T腿")
+    for nm, tg, bp, sp, qy, pn, stt, det in t_rows:
+        pn_txt = "—" if pn is None else f"{fmt_pnl(pn)}元"
+        P.append(f"{nm} [{tg}] 买{bp} 卖{sp} {qy}股 {pn_txt} ({stt})")
+        if det:   # 下钻: 该腿的具体操作时间/股数/持仓变化
+            P.append(f"    ↳ {det}")
+    if trades:
+        P.append(LEG_STATE_LEGEND)
+        P.append(f"合计: 已回补T{fmt_pnl(realized_today)} | 未回补浮动: "
+                 f"{fmt_pnl(floating_today)}元 | 费用: {fmt_amt(fee_today)}元(已扣) | "
+                 f"今日净盈亏: {fmt_pnl(net_today)}元")
     if idle:
         P.append("── 未成交原因(以下股票今日零成交) ──")
         for c, r in idle.items():
@@ -713,52 +750,23 @@ def build_eod_summary(state, prices, now):
     # ---- HTML表格版(微信) ----
     H = []
     H.append(notify.sec(f"📋 今日做T总览 ({len(trades)}笔)"))
-    if not grp_order:
+    if not trades:
         H.append("<div style='color:#bbbbbb;font-size:12px;'>今日无做T交易</div>")
-    for c in grp_order:
-        nm, rz, fl2, pn, ex = t_map[c]
-        head = (f"<b>{nm}</b>　已回补T"
-                f"{notify.colored(fmt_pnl(rz), notify.pnl_color(rz))} · "
-                f"未回补浮动{notify.colored(fmt_pnl(fl2), notify.pnl_color(fl2))} · "
-                f"合计{notify.colored(notify.bold(fmt_pnl(pn)), notify.pnl_color(pn))}"
-                + (notify.colored(f" ({ex})", config.C_GRAY) if ex else ""))
-        H.append(f'<div style="margin:8px 0 2px;font-size:13px;">{head}</div>')
-        rows = []
-        for t in [x for x in trades if x["code"] == c]:
-            sd = notify.colored(notify.bold(
-                {"buy": "买入", "sell": "卖出"}.get(
-                    t["side"], t.get("side_txt") or t["side"])),
-                config.C_GREEN if t["side"] in ("sell", "stop_clear",
-                                                "stop_t", "manual_sell")
-                else config.C_RED)
-            inf = leg_info.get(id(t))
-            if inf:
-                bp = "/".join(inf["bp"]) or "—"
-                sp = "/".join(inf["sp"]) or "—"
-            else:   # 非T腿成交(止损/手动同步): 显示自身成交价
-                bp = fmt_price(t["price"]) if t["side"] == "buy" else "—"
-                sp = fmt_price(t["price"]) if t["side"] != "buy" else "—"
-            rows.append([t["time"][:5], sd, str(t["qty"]), bp, sp,
-                         f"{t.get('shares_before', '?')}→{t.get('shares_after', '?')}",
-                         notify.colored(t.get("strat") or "", config.C_GRAY)])
-        H.append(notify.table(
-            ["时间", "方向", "股数", "买价", "卖价", "持仓变化", "T类"], rows))
-    H.append(notify.table(
-        ["已回补T合计", "未回补浮动", "费用", "今日净盈亏"],
-        [[notify.colored(fmt_pnl(realized_today), notify.pnl_color(realized_today)),
-          notify.colored(fmt_pnl(floating_today), notify.pnl_color(floating_today)),
-          fmt_amt(fee_today),
-          notify.colored(notify.bold(fmt_pnl(net_today)), notify.pnl_color(net_today))]]))
-    # T腿配对明细并入今日做T总览节(2026-12-02用户需求: 独立标题不保留)
-    if leg_rows:
-        H.append(notify.table(
-            ["股票", "类型", "买价", "卖价", "股数", "盈亏", "状态"],
-            [[nm, tg, bp, sp, str(qy),
+    if trades:
+        H.append(leg_merged_table(
+            [(nm, tg, bp, sp, qy,
+              notify.colored("—", config.C_GRAY) if pn is None else
               notify.colored(notify.bold(fmt_pnl(pn)), notify.pnl_color(pn)),
-              notify.colored(stt, config.C_GRAY)]
-             for nm, tg, bp, sp, qy, pn, stt, _tm in leg_rows]))
-    else:
-        H.append("<div style='color:#bbbbbb;font-size:12px;'>今日无T腿</div>")
+              notify.colored(stt, config.C_GRAY), det)
+             for nm, tg, bp, sp, qy, pn, stt, det in t_rows]))
+        H.append(notify.colored(LEG_STATE_LEGEND, config.C_GRAY))
+        H.append(f'<div style="font-size:13px;margin-top:2px;">合计: 已回补T'
+                 f'{notify.colored(fmt_pnl(realized_today), notify.pnl_color(realized_today))}'
+                 f' · 未回补浮动'
+                 f'{notify.colored(fmt_pnl(floating_today), notify.pnl_color(floating_today))}'
+                 f' · 费用{fmt_amt(fee_today)}(已扣) · 今日净盈亏'
+                 f'{notify.colored(notify.bold(fmt_pnl(net_today)), notify.pnl_color(net_today))}'
+                 f'</div>')
     if idle:
         irows = []
         for c, r in idle.items():
@@ -777,7 +785,7 @@ def build_eod_summary(state, prices, now):
         H.append(f"<div style='color:#bbbbbb;font-size:12px;'>{ai_line}</div>")
     H.append(notify.sec(f"累积做T盈亏(自{state['init_date']}起, 含未回补浮动)"))
     H.append(notify.table(
-        ["累计净盈亏", "累计费用"],
+        ["🧮累计净盈亏", "🧾累计费用"],
         [[notify.colored(notify.bold(fmt_pnl(net_cum)), notify.pnl_color(net_cum)),
           fmt_amt(state["cum_fee"])]]))
     H.append(notify.sec("💰 账户概况"))

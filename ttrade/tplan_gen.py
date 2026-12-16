@@ -10,6 +10,8 @@ t_plan 每日自动生成 (9:25 程序启动时触发)
       止损线 = 低吸下限 - S×ATR, 单次T价差 = max(0.15, 0.5×ATR)
       BOLL降级为方向过滤: 锚<中轨(弱势) 高抛贴价+低吸加深; 锚<下轨-0.5ATR 低吸置空
       (旧法锚在BOLL下轨/中轨, 趋势期跟不上价格, 带宽1.9×ATR远超日内振幅, 已作废)
+      V3_LEVELS_EN=True 时改为价位驱动(2026-12-13): 支撑位/压力位/筹码密集区
+      生成区间(ttrade/levels.py), 无有效价位时回退上述ATR档
   因子B 大盘竞价: |竞价涨跌|≥2.5% -> 低吸置空观望(锚定后只保留该风险闸, 不再偏移价位)
   因子C 个股竞价: |gap|≥max(3%, 2ATR) -> 低吸置空; 平开但放量(量比≥3) -> 高抛上移
       (锚已取竞价价, 原多档偏移会与锚重复计入, 2026-12-07 收敛)
@@ -113,6 +115,25 @@ def _base_from_anchor(row, ind, i, anchor, atr, is_auction):
         notes.append(f"锚{anchor:.2f}低于BOLL下轨{lo:.2f}超{config.TP_BREAK_ATR:g}ATR, "
                      f"低吸置空防接飞刀")
     return notes
+
+
+def _levels_plan(row, bars, ind, i, anchor, atr):
+    """因子A替代(2026-12-13): 支撑位/压力位/筹码密集区定价(ttrade/levels.py);
+    价位缺失/异常时回退ATR档锚定; 返回说明list"""
+    from ttrade import levels as lv_mod
+    z = None
+    if getattr(config, "LV_CHIP_EN", True):
+        try:
+            from ttrade import chip as chip_mod
+            z = chip_mod.chip_zone(bars)
+        except Exception as e:
+            print("[t_plan] 筹码密集区计算失败(仅用价位):", e)
+    lv = lv_mod.daily_levels(bars, z)
+    p = lv_mod.plan(anchor, atr, lv)
+    if not p:
+        return _base_from_anchor(row, ind, i, anchor, atr, bool(anchor))
+    row.update(p)
+    return [lv_mod.describe(anchor, lv, p)]
 
 
 def _mkt_guard(row, mkt_pct):
@@ -261,7 +282,9 @@ def generate_daily_plan(now=None, dry=False):
             except Exception:
                 q = {}
             anchor = q.get("price") or last_close      # 竞价价(9:26)优先, 取不到用昨收
-            notes += _base_from_anchor(row, ind, i, anchor, atr, bool(q.get("price")))
+            notes += _levels_plan(row, bars, ind, i, anchor, atr) \
+                if getattr(config, "V3_LEVELS_EN", False) \
+                else _base_from_anchor(row, ind, i, anchor, atr, bool(q.get("price")))
             notes += _mkt_guard(row, mkt_pct)                            # 因子B
             notes += _gap_guard(row, q, atr, last_close)                 # 因子C
             notes += _news_shift(row, code, atr)                         # 因子D

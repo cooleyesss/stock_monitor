@@ -115,6 +115,8 @@ def env_of(state, code, plan, q, now):
                     p * config.V3_GRID_MIN_PCT) if plan_sprd else 0.0,
         "prev_close": prev_close, "ma20": ma20, "atr": atr,
         "chip_lo": (chip_z or {}).get("lo"), "chip_hi": (chip_z or {}).get("hi"),
+        # 当日开盘持仓(底仓保护基数, 2026-12-13; 首次轮询时未做T, 即昨收持仓)
+        "base_qty": int((state.get("positions", {}).get(code) or {}).get("shares") or 0),
     }
     envs[code] = env
     tags = []
@@ -216,8 +218,12 @@ def notify_sell_open(state, code, name, q, leg, env, dry):
     if dry:
         return
     p, pct = q["price"], q.get("pct", 0) or 0
+    grid_k = leg.get("grid_k", config.V3_GRID_K)
     levels = " / ".join(account.fmt_price(leg["sell_price"] - k * env["sprd"])
-                        for k in config.V3_GRID_K)
+                        for k in grid_k)
+    half = bool(leg.get("half"))
+    plan_txt = ("半仓单档回补" if half else f"网格回补计划(各1/{len(grid_k)})")
+    open_reason = leg.get("open_reason") or "反T卖出(标准触发)"
     notify.send(
         f"🎯 v3反T卖出·已成交 {name}",
         "<br>".join([
@@ -225,9 +231,10 @@ def notify_sell_open(state, code, name, q, leg, env, dry):
             notify.colored(notify.bold(f"📤 卖出{leg['qty0']}股@"
                                        f"{account.fmt_price(leg['sell_price'])}"),
                            config.C_GREEN),
-            f"📐 网格回补计划(各1/3): {levels}",
+            f"📐 {plan_txt}: {levels}",
             notify.colored(f"🌙 {config.V3_CLOSE_EOD}未回补部分现价兜底闭合",
                            config.C_GRAY),
+            notify.colored(f"💡 操作理由: {open_reason}", config.C_ORANGE),
             tail(state)]))
 
 
@@ -237,6 +244,20 @@ def notify_rebuy(state, code, name, q, leg, gi, rec, env, dry):
     p, pct = q["price"], q.get("pct", 0) or 0
     done = sum(1 for f in leg["fills"] if f)
     dev = (leg["sell_price"] - rec["price"]) / leg["sell_price"] * 100
+    # 档位目标价 + 剩余档状态(按 leg 实际档位数, 兼容半仓单档)
+    k_list = leg.get("grid_k", config.V3_GRID_K)
+    future_parts = []
+    for gj in range(gi + 1, len(k_list)):
+        if gj < len(leg["fills"]) and not leg["fills"][gj]:
+            tgt = leg["sell_price"] - k_list[gj] * env["sprd"]
+            future_parts.append(f"第{gj + 1}档目标{account.fmt_price(tgt)}")
+    open_reason = leg.get("open_reason", "")
+    rebuy_reason = f"卖价{account.fmt_price(leg['sell_price'])}下方第{gi + 1}档(间距{env['sprd']:.3f}), 现价触目标价自动接回"
+    if future_parts:
+        rebuy_reason += f"; 剩余: {', '.join(future_parts)}"
+    if done == len(leg["fills"]) and leg["qty"] == 0:
+        rebuy_reason += " ✅全部回补完成, 腿闭合"
+    reason = f"{open_reason} → {rebuy_reason}" if open_reason else rebuy_reason
     notify.send(
         f"🔄 v3网格回补{gi + 1}档·已成交 {name}",
         "<br>".join([
@@ -248,6 +269,7 @@ def notify_rebuy(state, code, name, q, leg, gi, rec, env, dry):
             f"剩余{leg['qty']}股未回补",
             (notify.colored(f"🌙 剩余部分{config.V3_CLOSE_EOD}兜底闭合",
                             config.C_ORANGE) if leg["qty"] > 0 else ""),
+            notify.colored(f"💡 操作理由: {reason}", config.C_ORANGE),
             tail(state)]))
 
 
@@ -265,6 +287,9 @@ def notify_pt(state, code, name, q, carry, dev, dry):
             f"📉 VWAP乖离{dev * 100:+.1f}%(深于-{config.V3_VWAP_DEV * 100:.0f}%), "
             f"超跌企稳确认(3根5分钟不创新低+收阳)",
             notify.colored("🌅 T+1: 次日开盘出场(隔日T, 含隔夜风险)", config.C_ORANGE),
+            notify.colored(f"💡 操作理由: VWAP深乖离超跌反弹"
+                           f"{' · 密集区下沿支撑' if carry.get('chip_lo') else ''}"
+                           f", 隔日平仓锁定利润", config.C_ORANGE),
             tail(state)]))
 
 
@@ -282,7 +307,11 @@ def notify_carry_exit(state, code, name, q, rec, carry, dry):
             head(name, code, p, pct),
             f"📤 卖出{rec['qty']}股@{account.fmt_price(rec['price'])} "
             f"(昨买{account.fmt_price(carry['price'])})",
-            txt, tail(state)]))
+            txt,
+            notify.colored(f"💡 操作理由: 昨日VWAP深乖离接的正T腿, "
+                           f"今日开盘纪律出场(锁定{'盈利' if pnl > 0 else '止损隔夜风险'})",
+                           config.C_ORANGE),
+            tail(state)]))
 
 
 def notify_fallback(state, code, name, q, rec, leg, dry):
@@ -290,6 +319,20 @@ def notify_fallback(state, code, name, q, rec, leg, dry):
         return
     p, pct = q["price"], q.get("pct", 0) or 0
     dev = (leg["sell_price"] - rec["price"]) / leg["sell_price"] * 100
+    # 拼兜底理由: 开腿时间+原因, 网格几档未触发
+    open_time = leg.get("open_time", "")
+    open_reason = leg.get("open_reason", "")
+    n_grid = sum(1 for f in leg["fills"] if f)
+    total_grid = len(leg["fills"])
+    grid_parts = []
+    for gi, f in enumerate(leg["fills"]):
+        grid_parts.append(f"第{gi + 1}档{'✅已回补' if f else '❌未触发'}")
+    grid_status = ", ".join(grid_parts)
+    fallback_reason = (f"今日{open_time}高抛{leg['qty0']}股@{account.fmt_price(leg['sell_price'])}"
+                       if open_time else f"今日高抛{leg['qty0']}股@{account.fmt_price(leg['sell_price'])}")
+    fallback_reason += f"; 网格{n_grid}/{total_grid}档触发({grid_status})"
+    fallback_reason += f"; 按V3纪律{config.V3_CLOSE_EOD}现价闭合反T腿, 保证日内零空仓"
+    reason = f"{open_reason} → {fallback_reason}" if open_reason else fallback_reason
     notify.send(
         f"🌙 v3收盘兜底回补·已闭合 {name}",
         "<br>".join([
@@ -298,6 +341,7 @@ def notify_fallback(state, code, name, q, rec, leg, dry):
             f"(卖价{account.fmt_price(leg['sell_price'])}, "
             f"{'低于卖价' if dev > 0 else '高于卖价(冲高回落失败)'}{abs(dev):.2f}%)",
             notify.colored("✅ 反T腿已全部闭合, 持仓还原", config.C_RED),
+            notify.colored(f"💡 操作理由: {reason}", config.C_ORANGE),
             tail(state)]))
 
 
@@ -314,4 +358,7 @@ def notify_stop_alert(state, code, name, q, line, dry):
             notify.colored("v3策略不清仓: 反T网格回补+兜底即T腿风控, 底仓不动",
                            config.C_GRAY),
             notify.colored("(需恢复清仓保护请将STRAT_V3_EN置False)", config.C_GRAY),
+            notify.colored("💡 操作理由: 触发STOP_LOSS_MODE=告警模式, 破止损线后仅推送提示; "
+                           "反T腿仍按网格回补+尾盘兜底闭合, T腿风险由回补纪律而非清仓控制",
+                           config.C_ORANGE),
             tail(state)]))

@@ -89,6 +89,21 @@ def plan_prices(base, anchor=None):
             "sprd": max(0.15, config.TP_SPRD_A * atr)}
 
 
+def plan_levels(base, anchor=None, zone=None, near_a=None, far_a=None):
+    """价位驱动区间(2026-12-13): 支撑/压力位+筹码密集区 -> v3 plan价位
+    与实盘 ttrade/levels.py 同源; 价位缺失回退ATR档(plan_prices)。
+    lo2/hi1/stop/sprd 字段名沿用回测口径, 供旧策略与v3共用"""
+    from ttrade import levels as lv_mod
+    anchor = anchor or base["prev_close"]
+    lv = lv_mod.daily_levels(base["past"], zone)
+    p = lv_mod.plan(anchor, base["atr"], lv, near_a=near_a, far_a=far_a)
+    if not p:
+        return plan_prices(base, anchor)
+    return {"lo2": p["buy_high"] or 0.0, "hi1": p["sell_low"],
+            "stop": p["stop_loss"], "sprd": p["min_spread"],
+            "buy_low": p["buy_low"], "sell_high": p["sell_high"]}
+
+
 def lot_of(shares):
     return max(int(shares * config.LOT_RATIO // 100) * 100, 0)
 
@@ -354,6 +369,8 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
       up_stop=k 反T腿上行止损(现价≥卖价+k×网格间距即买回, 之后当日不再开反T)
       no_limit_sell=True 急拉近涨停不卖(距涨停<0.5%)
       spike_half=True 急拉高抛分批(当日首笔急拉只卖半量)
+      base_keep=1/3 底仓保护(非盈利票至少留开盘持仓×此值) / profit_free=True 盈利票豁免
+      cost_map={code:成本} 盈利判定基准 / lot_mult=2 单腿T量倍数(2=2/3仓)
     chip_en=True时镜像实盘ttrade_v3筹码密集区+滞涨三接入点:
       ①上沿/滞涨开反T ②下沿支撑放宽正T ③密集区内部不开新腿(inside_block可关)
     ml=SVM周频方向闸门(2026-11-13): {"pred": 1涨/0跌/None,
@@ -381,6 +398,10 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
         strong = (cl[-1] / cl[-4] - 1 > 0.20
                   or (cl[-1] / cl[-2] - 1 >= lim and cl[-2] / cl[-3] - 1 >= lim))
     stopped_up = False                            # 上行止损已触发: 当日不再开反T
+    base_qty = acct.shares                        # 当日开盘持仓(底仓保护基数)
+    base_keep = rules.get("base_keep", 0.0)
+    profit_free = rules.get("profit_free", False)
+    cost = (rules.get("cost_map") or {}).get(acct.code)
     n_spike_sold = 0                              # 当日急拉卖出笔数(分批用)
     sprd = max(plan["sprd"] * 0.75, yd_close * 0.012)    # 网格间距≥1.2%
     z_hi = zone["hi"] if (chip_en and zone) else None
@@ -469,10 +490,17 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
                     hot = bool(upper or dev >= stall_dev)
             if hot:
                 price = px if spike else max(plan["hi1"], px)  # 急拉按触发价卖(保守)
-                sqty = min(pm_lot or lot_of(acct.shares), acct.yd)
+                lot_base = pm_lot or lot_of(acct.shares)
+                sqty = (lot_base if pm_lot else
+                        std_lot(lot_base * rules.get("lot_mult", 1.0)))
+                sqty = min(sqty, acct.yd)
                 if spike and rules.get("spike_half") and n_spike_sold == 0 \
                         and sqty >= 200:
                     sqty = std_lot(sqty // 2)       # 分批: 首笔急拉只卖半量
+                if base_keep > 0 and not (profit_free and cost and px > cost):
+                    protect = std_lot(int(base_qty * base_keep))
+                    sqty = min(sqty, max(int(acct.shares - acct.today_buy)
+                                         - protect, 0))   # 底仓保护: 非盈利票留底仓
                 q = acct.sell(b["dt"], sqty, price, "新反T卖")
                 if q:
                     n_sell += 1
@@ -571,7 +599,7 @@ def load_data(codes, m5_lmt=2400):
 
 def run_backtest(codes, shares_map, cash0=57010.07, m5_lmt=2400,
                  chip_cfg=None, data=None, run_old_too=True, ml_cfg=None,
-                 lunch_en=False, spike_cfg=None, rules=None):
+                 lunch_en=False, spike_cfg=None, rules=None, levels_cfg=None):
     """rules: 实验规则开关(见run_new; None=现行)
     chip_cfg: {pct, days, float_mult, stall_n, stall_dev, support_dev,
     edge, inside_block}; None=当前v3基线(不启用筹码/滞涨)
@@ -579,7 +607,9 @@ def run_backtest(codes, shares_map, cash0=57010.07, m5_lmt=2400,
     None=不启用SVM方向闸门
     lunch_en(2026-11-23): 午盘重预测开关(仅NEW策略生效)
     spike_cfg(2026-12-02): {pct, dev, min_pct, bars} 盘中急拉高抛;
-    None=不启用(基线)"""
+    None=不启用(基线)
+    levels_cfg(2026-12-13): {near_a, far_a, chip} 支撑/压力+筹码密集区驱动区间;
+    None=沿用t_plan纯ATR锚定(基线)"""
     data = data or load_data(codes, m5_lmt)
     all_days = sorted(set().union(*[set(d["days"]) for d in data.values()]))
     # 大盘多日形态逐日回放(2026-12-02): 上证日K截至前一日(无未来函数), phase驱动急拉back
@@ -631,6 +661,15 @@ def run_backtest(codes, shares_map, cash0=57010.07, m5_lmt=2400,
             if not base:
                 continue
             plan = plan_prices(base, bars[0]["open"] if bars else None)
+            if levels_cfg:
+                lz = None
+                if levels_cfg.get("chip"):
+                    lz = daily_zone(c, d, config.V3_CHIP_PCT,
+                                    config.V3_CHIP_DAYS,
+                                    config.V3_CHIP_FLOAT_MULT)
+                plan = plan_levels(base, bars[0]["open"] if bars else None,
+                                   lz, levels_cfg.get("near_a"),
+                                   levels_cfg.get("far_a"))
             sh = shares_map[c]
             nm = names.get(c, c)
             # ---- OLD ----
@@ -990,6 +1029,51 @@ def review_report(days=5, codes=None):
           f"其中收盘上涨{n_up}个")
 
 
+def sweep_levels(codes, shares_map, cash0=57010.07, m5_lmt=2400, grid=True):
+    """价位驱动区间对比/扫参(2026-12-13): 基线t_plan(纯ATR锚定) vs 支撑压力位+筹码密集区
+    grid=True : near_a×far_a×chip区间 敏感性网格, 输出TOP榜单
+    grid=False: 只跑config默认档(LV_NEAR_A/LV_FAR_A/LV_CHIP_EN)对比
+    口径: 两臂v3其余开关完全一致(chip_cfg=None), 只换区间价位来源"""
+    data = load_data(codes, m5_lmt)
+    res0, det0, days = run_backtest(codes, shares_map, m5_lmt=m5_lmt,
+                                    chip_cfg=None, data=data, run_old_too=False)
+    m0 = metrics(res0["NEW"], det0["NEW"], days)
+    print(f"基线(t_plan锚定): 配对{m0['n']}对 胜率{m0['win_rate']:.0f}% "
+          f"净盈亏{m0['pnl']:+,.2f} 费用{m0['fee']:,.2f} "
+          f"腿{m0['n_leg']} 夏普{m0['sharpe']:.3f}")
+    combos = ([{"near_a": config.LV_NEAR_A, "far_a": config.LV_FAR_A,
+                "chip": config.LV_CHIP_EN}] if not grid else
+              [{"near_a": n, "far_a": f, "chip": ch}
+               for n in (0.8, 1.0, 1.2, 1.5)
+               for f in (1.6, 2.0)
+               for ch in (False, True)])
+    rows = []
+    for cfg in combos:
+        res, det, _ = run_backtest(codes, shares_map, m5_lmt=m5_lmt,
+                                   chip_cfg=None, data=data, run_old_too=False,
+                                   levels_cfg=cfg)
+        m = metrics(res["NEW"], det["NEW"], days)
+        rows.append((cfg, m))
+        print(f"价位[near={cfg['near_a']:.1f}ATR far={cfg['far_a']:.1f}ATR "
+              f"密集区{'Y' if cfg['chip'] else 'N'}]: 配对{m['n']} "
+              f"胜率{m['win_rate']:.0f}% 净{m['pnl']:+,.2f} "
+              f"腿{m['n_leg']} 夏普{m['sharpe']:.3f}", flush=True)
+    rows.sort(key=lambda x: (-x[1]["pnl"], -x[1]["sharpe"]))
+    print(f"\n===== 价位驱动TOP{min(10, len(rows))} (按净盈亏, 夏普次序) =====")
+    print("near far 密集区 | 配对 胜率   净盈亏    费用   腿  夏普")
+    for cfg, m in rows[:10]:
+        print(f"{cfg['near_a']:.1f} {cfg['far_a']:.1f}   "
+              f"{'Y' if cfg['chip'] else 'N'}   | {m['n']:3d} "
+              f"{m['win_rate']:3.0f}% {m['pnl']:+10,.2f} "
+              f"{m['fee']:8,.2f} {m['n_leg']:3d} {m['sharpe']:.3f}")
+    print(f"基线:            | {m0['n']:3d} {m0['win_rate']:3.0f}% "
+          f"{m0['pnl']:+10,.2f} {m0['fee']:8,.2f} {m0['n_leg']:3d} "
+          f"{m0['sharpe']:.3f}")
+    best = rows[0][1]["pnl"] - m0["pnl"]
+    print(f"最优组净盈亏差: {best:+,.2f} "
+          f"({'正增量, 可置V3_LEVELS_EN=True' if best > 0 else '无正增量, 暂不开启'})")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--codes", default="603169,600557,300207,600480,300455,"
@@ -1015,6 +1099,10 @@ if __name__ == "__main__":
                     help="急拉高抛三通道敏感性扫参(pct×dev×脉冲, 输出TOP榜单)")
     ap.add_argument("--review", action="store_true",
                     help="近N日逐日回放(急拉未卖出/平开弃做清单, 只读)")
+    ap.add_argument("--levels", action="store_true",
+                    help="价位驱动区间对比(基线t_plan vs 支撑压力位+筹码密集区)")
+    ap.add_argument("--levels-sweep", action="store_true", dest="levels_sweep",
+                    help="价位驱动区间扫参(near×far×密集区, 输出TOP榜单)")
     ap.add_argument("--days", type=int, default=5, help="--review 回放的交易日数")
     args = ap.parse_args()
     codes = args.codes.split(",")
@@ -1035,6 +1123,10 @@ if __name__ == "__main__":
         sweep_spike(codes, shares_map, m5_lmt=args.m5, grid=False)
     elif args.spike_sweep:
         sweep_spike(codes, shares_map, m5_lmt=args.m5, grid=True)
+    elif args.levels:
+        sweep_levels(codes, shares_map, m5_lmt=args.m5, grid=False)
+    elif args.levels_sweep:
+        sweep_levels(codes, shares_map, m5_lmt=args.m5, grid=True)
     else:
         chip_cfg = None
         if args.chip:
