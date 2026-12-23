@@ -38,19 +38,26 @@ def path(dataset, date=None):
 
 
 def load(dataset, date=None):
-    """读本地快照; 不存在/损坏返回 {}"""
+    """读本地快照; 不存在/损坏返回 {}
+    2026-12-22 修复: ①缓存时间戳用文件mtime(不是首次load时刻), 否则刚load完 age()≈0
+    -> fresh()误判新鲜; ②其它进程改写了磁盘文件(mtime变新)时自动重读, 防进程内缓存过期"""
     date = date or _today()
     key = (dataset, date)
-    if key in _MEM:
+    p = path(dataset, date)
+    try:
+        disk_ts = os.path.getmtime(p)
+    except Exception:
+        disk_ts = 0.0
+    if key in _MEM and _MEM[key][0] >= disk_ts:
         return _MEM[key][1]
     try:
-        with open(path(dataset, date), encoding="utf-8") as f:
+        with open(p, encoding="utf-8") as f:
             data = json.load(f)
         if not isinstance(data, dict):
             data = {}
     except Exception:
         data = {}
-    _MEM[key] = (time.time(), data)
+    _MEM[key] = (disk_ts if disk_ts else time.time(), data)
     return data
 
 
@@ -75,7 +82,8 @@ def save(dataset, payload, date=None):
 
 
 def merge(dataset, items, date=None):
-    """合并写入: 同名键覆盖, 其余保留; 返回合并后的完整快照"""
+    """合并写入: 同名键覆盖, 其余保留; 返回合并后的完整快照
+    2026-12-22: 合并基准以磁盘最新为准(load 已按mtime校验), 防旧进程缓存覆盖其它进程的新写入"""
     date = date or _today()
     cur = dict(load(dataset, date))
     cur.update(items or {})

@@ -351,6 +351,11 @@ def build(state, bars_map=None, fills=None, rep_date=None, sel=None, now=None,
                                             if e.get("first_date") in _eq_days
                                             and rep_date in _eq_days else None),
                                 "extreme": e.get("extreme", False),
+                                "tags": [t.get("n") for t in (e.get("tags") or [])
+                                         if t.get("n")],
+                                "ql_signal": e.get("ql_signal", ""),
+                                "ql_life": e.get("ql_life"),
+                                "ql_platform": e.get("ql_platform"),
                                 "held": state["accounts"].get(e["code"], {})
                                         .get("sh", 0) > 0}
                                for e in (obs[0] or [])]}
@@ -907,15 +912,17 @@ window.__qs_state={};
   b+=`<div style="margin-bottom:8px">当前池内择优: <b class="pos">`
    +PL.best.map(x=>`${x.name}(${pct(x.mom*100)})`).join('、')+'</b></div>';
  if(PL.rows&&PL.rows.length){
-  b+='<table><tr><th>候选(按动量)</th><th>所属板块</th><th>20日动量</th><th>现价</th><th title="入池首日收盘 -> 最近刷新日收盘">进池后涨幅</th><th>上榜</th><th>标记</th></tr>';
+  b+='<table><tr><th>候选(按多因子分)</th><th>所属板块</th><th>20日动量</th><th>现价</th><th title="入池首日收盘 -> 最近刷新日收盘">进池后涨幅</th><th>上榜</th><th>标签/标记</th></tr>';
   for(const e of PL.rows){
    const ci=(e.chg_in==null)?'<span class="mut">-</span>'
     :`<span class="${e.chg_in>=0?'pos':'neg'}"><b>${e.chg_in>=0?'+':''}${e.chg_in.toFixed(1)}%</b></span>`
      +(e.in_days!=null?`<span class="mut"> ${e.in_days}日</span>`:'');
+   const tg=(e.tags||[]).map(t=>`<span style="display:inline-block;padding:1px 5px;margin-right:3px;border-radius:4px;background:#3f4a5a;color:#fff;font-size:11px">${t}</span>`).join('');
+   const ql=e.ql_signal?` <span class="mut">${e.ql_signal}号${e.ql_life!=null?' 生命线'+e.ql_life:''}</span>`:'';
    b+=`<tr><td>${e.name}(${e.code})${e.held?' <span class="mut">[已持仓]</span>':''}</td>
     <td>${e.board}</td><td class="pos">${pct(e.mom*100)}</td><td>${e.close.toFixed(3)}</td>
     <td>${ci}</td>
-    <td>${e.hits}</td><td>${e.extreme?'<span style="color:var(--amber)">⚠连板极端</span>':'<span class="mut">-</span>'}</td></tr>`;}
+    <td>${e.hits}</td><td>${tg||'<span class="mut">-</span>'}${ql}${e.extreme?' <span style="color:var(--amber)">⚠连板极端</span>':''}</td></tr>`;}
   b+='</table>';}
  el.innerHTML=b;})();
 

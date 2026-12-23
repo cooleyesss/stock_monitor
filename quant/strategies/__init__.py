@@ -31,6 +31,7 @@ from . import (  # noqa: E402,F401
     universe,            # 扫描宇宙(行业板->成分股; picker调用)
     pick,                # 六因子选股(picker冻结内核的插件封装)
     mainline,            # 主线优先选股(读公共层common/theme.py的主线判定)
+    qianlong,            # 潜龙战法选股(首板试盘→放量断板→缩量守线→A/B买点)
 )
 
 # 登记到公共决策核的规则插槽(core不import quant, 由本包主动登记; 可被实验策略覆盖/追加)

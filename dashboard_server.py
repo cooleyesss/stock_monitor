@@ -85,6 +85,10 @@ class Handler(BaseHTTPRequestHandler):
                     tt=bool(payload.get("tt")), qt=bool(payload.get("qt"))))
             if path == "/api/holdings/ocr":
                 return self._json(api.holdings_ocr(payload.get("img") or ""))
+            if path == "/api/ttrade/watch/add":
+                return self._json(api.watch_add(payload.get("q") or ""))
+            if path == "/api/ttrade/watch/remove":
+                return self._json(api.watch_remove(payload.get("code") or ""))
         except Exception as e:
             return self._json({"ok": False, "msg": f"{type(e).__name__}: {e}"}, 500)
         return self._json({"ok": False, "msg": "未知路由"}, 404)
@@ -115,38 +119,39 @@ def _is_trading_day(now=None):
 
 
 def _eod_scheduler_loop():
-    """每个交易日 15:05 刷新日级标签; 失败则每 5 分钟重试到 17:00。"""
+    """每个交易日 15:05 刷新日级标签; 未全部完成则每 5 分钟断点重试到 17:00。
+    服务在 15:05~17:00 之间重启时会自动补跑当天(断点续传只处理未完成的股票)。"""
     import eod_refresh
+    last_run_date = None
     while True:
         now = datetime.datetime.now()
-        # 下一个 15:05
+        # 到点触发(含服务重启后的当日补跑): 交易日 15:05~17:00 且今天还没跑过
+        if (_is_trading_day(now) and last_run_date != now.date()
+                and now.time() >= datetime.time(15, 5)
+                and now.time() < datetime.time(17, 0)):
+            last_run_date = now.date()
+            deadline = datetime.datetime.combine(now.date(), datetime.time(17, 0))
+            attempt = 0
+            while datetime.datetime.now() < deadline:
+                attempt += 1
+                try:
+                    _log(f"[EOD调度] 第 {attempt} 次尝试刷新日级标签...")
+                    eod_refresh.refresh_eod_labels(log=_log)
+                    _log("[EOD调度] 日级标签刷新完成")
+                    break
+                except Exception as e:
+                    _log(f"[EOD调度] 第 {attempt} 次未全部完成: {e}, 5分钟后断点重试")
+                    time.sleep(300)
+            else:
+                _log("[EOD调度] 已到 17:00 仍未全部完成, 明天继续")
+            continue
+        # 否则睡到下一个 15:05
         target = now.replace(hour=15, minute=5, second=0, microsecond=0)
         if now >= target:
             target += datetime.timedelta(days=1)
         wait = (target - now).total_seconds()
         _log(f"[EOD调度] 下次刷新 {target:%Y-%m-%d %H:%M}, 等待 {int(wait)}s")
-        time.sleep(wait)
-
-        # 到点: 非交易日跳过(等下一天)
-        if not _is_trading_day(target):
-            _log(f"[EOD调度] {target:%Y-%m-%d} 非交易日, 跳过")
-            continue
-
-        # 交易日: 刷新, 失败每 5 分钟重试直到 17:00
-        deadline = target.replace(hour=17, minute=0)
-        attempt = 0
-        while datetime.datetime.now() < deadline:
-            attempt += 1
-            try:
-                _log(f"[EOD调度] 第 {attempt} 次尝试刷新日级标签...")
-                eod_refresh.refresh_eod_labels(log=_log)
-                _log("[EOD调度] 日级标签刷新完成")
-                break
-            except Exception as e:
-                _log(f"[EOD调度] 第 {attempt} 次失败: {e}, 5分钟后重试")
-                time.sleep(300)
-        else:
-            _log("[EOD调度] 已到 17:00 仍未成功, 放弃今天")
+        time.sleep(max(wait, 1))
 
 
 def main(port=8777):

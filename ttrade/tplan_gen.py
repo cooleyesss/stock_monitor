@@ -270,7 +270,10 @@ def generate_daily_plan(now=None, dry=False):
         old_note = " | ".join(old_parts)
         notes = []
         try:
-            bars = quotes.fetch_kline_bars(code, klt=101, lmt=60)
+            # 2026-12-18 修正: lmt 60→80. 9:26增量缓存常已带今日形成中bar,
+            # 剔除后若只剩59根, chip_zone(60日窗口+中位量定流通盘)结果会漂移
+            # (如300285低吸下限/止损差3.5元); 多拉20根后仍留≥60根, 与env_of同窗口
+            bars = quotes.fetch_kline_bars(code, klt=101, lmt=80)
             if bars and bars[-1]["dt"][:10] == now.strftime("%Y-%m-%d"):
                 bars = bars[:-1]           # 9:26时点丢弃今日forming bar(指标只用昨日收盘)
             ind = build_ind(bars)

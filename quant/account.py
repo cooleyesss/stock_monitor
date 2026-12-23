@@ -137,6 +137,73 @@ def append_log(text, dry=False):
         f.write(text.rstrip("\n") + "\n")
 
 
+def closed_rounds():
+    """历史清仓记录: 从成交流水(quant_trades.csv)按时间顺序还原每只标的的
+    建仓→清仓轮次(买入建仓、卖出后持股归零记一条), 返回按清仓日倒序的 list[dict].
+    初始持仓(流水无买入记录)的清仓不计入(2026-12-17用户要求清除).
+    字段: date(清仓日)/open_date/hold_days/code/name/qty/buy_price/sell_price/
+          pnl/pnl_pct/reason/leg"""
+    if not os.path.exists(TRADES_CSV):
+        return []
+    with open(TRADES_CSV, encoding="utf-8-sig") as f:
+        rows = list(csv.DictReader(f))
+    rows.sort(key=lambda r: r.get("date") or "")   # 稳定排序: 同日保持文件顺序
+    open_r, out = {}, []
+    for r in rows:
+        code = (r.get("code") or "").strip()
+        side = (r.get("side") or "").upper()
+        try:
+            qty = int(float(r.get("qty") or 0))
+        except ValueError:
+            qty = 0
+        amt = _money(r.get("amount")) or 0.0
+        fee = _money(r.get("fee")) or 0.0
+        if not code or qty <= 0:
+            continue
+        rd = open_r.get(code)
+        if side == "BUY":
+            if not rd:
+                rd = {"open_date": r.get("date"), "qty": 0, "buy_qty": 0,
+                      "buy_amt": 0.0, "buy_fee": 0.0, "sell_qty": 0,
+                      "sell_amt": 0.0, "sell_fee": 0.0, "name": "", "leg": ""}
+                open_r[code] = rd
+            rd["qty"] += qty
+            rd["buy_qty"] += qty
+            rd["buy_amt"] += amt
+            rd["buy_fee"] += fee
+        elif side == "SELL":
+            if not rd:
+                continue   # 初始持仓清仓(流水无买入记录): 不计入历史清仓记录
+            rd["qty"] -= qty
+            rd["sell_qty"] += qty
+            rd["sell_amt"] += amt
+            rd["sell_fee"] += fee
+            rd["name"] = (r.get("name") or "").strip() or rd["name"]
+            rd["leg"] = (r.get("leg") or "").strip() or rd["leg"]
+            if rd["qty"] > 0:
+                continue   # 部分卖出, 轮次未结束
+            open_r.pop(code, None)
+            buy_cost = rd["buy_amt"] + rd["buy_fee"]
+            d = {"date": r.get("date"), "open_date": rd["open_date"],
+                 "code": code, "name": rd["name"], "qty": rd["sell_qty"],
+                 "buy_price": round(rd["buy_amt"] / rd["buy_qty"], 3),
+                 "sell_price": round(rd["sell_amt"] / rd["sell_qty"], 3),
+                 "pnl": round(rd["sell_amt"] - rd["sell_fee"] - buy_cost, 2),
+                 "pnl_pct": (round((rd["sell_amt"] - rd["sell_fee"] - buy_cost)
+                                   / buy_cost * 100, 2) if buy_cost else None),
+                 "reason": (r.get("reason") or "").strip(),
+                 "leg": rd["leg"], "hold_days": None}
+            try:
+                import datetime
+                d["hold_days"] = (datetime.date.fromisoformat(d["date"]) -
+                                  datetime.date.fromisoformat(d["open_date"])).days
+            except (TypeError, ValueError):
+                pass
+            out.append(d)
+    out.sort(key=lambda x: x.get("date") or "", reverse=True)
+    return out
+
+
 # ---------------- 手动观察池(用户在holdings_editor维护, 2026-10-20) ----------------
 WATCHLIST_HEADERS = ["代码", "名称", "备注"]
 

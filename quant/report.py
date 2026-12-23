@@ -610,6 +610,24 @@ def _pool_section(obs, state, cal, rep_date, menv=None):
             f"排序口径: {'连板行情(妖股/连板股优先)' if zt_on else '非连板行情(极端标的沉底)'}, "
             f"趋势股规则不受影响; 保鲜期{config.PICK_POOL_KEEP}个交易日, 超龄自动出池",
             config.C_GRAY)
+    # 潜龙战法当日买点明细(2026-12-21)
+    ql_rows = [e for e in snap if e.get("ql_signal")]
+    if ql_rows:
+        qr = []
+        for e in ql_rows[:6]:
+            life = e.get("ql_life")
+            plat = e.get("ql_platform")
+            qsc = e.get("ql_score")
+            qr.append([f"{e['name']}({e['code']})", e.get("ql_signal") or "-",
+                       e.get("ql_stage") or "-",
+                       f"{life:.2f}" if isinstance(life, (int, float)) else "-",
+                       f"{plat:.2f}" if isinstance(plat, (int, float)) else "-",
+                       str(e.get("ql_osc_days") if e.get("ql_osc_days") is not None else "-"),
+                       f"{qsc:+.2f}" if isinstance(qsc, (int, float)) else "-",
+                       e.get("reason") or "-"])
+        body += notify.sec("潜龙战法买点(低位首板试盘→放量断板→缩量守线→A/B信号)")
+        body += notify.table(["候选", "买点", "阶段", "生命线", "平台高点",
+                              "震荡日", "成色分", "说明"], qr)
     return body
 
 

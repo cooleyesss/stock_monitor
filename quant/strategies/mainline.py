@@ -40,9 +40,11 @@ def _key(x):
             -(x.get("score") if x.get("score") is not None else x.get("mom", 0.0)))
 
 
-def select(held=None, cool_dates=None):
-    """picker.select的主线优先包装(quant内所有选股入口统一走这里)"""
-    return apply(picker.select(held=held, cool_dates=cool_dates), held, cool_dates)
+def select(held=None, cool_dates=None, rep_date=None):
+    """picker.select的主线优先包装(quant内所有选股入口统一走这里)
+    rep_date: 透传给picker做数据日期守卫(仅接受末根日K==报告日的标的)"""
+    return apply(picker.select(held=held, cool_dates=cool_dates, rep_date=rep_date),
+                 held, cool_dates)
 
 
 @REGISTRY.register

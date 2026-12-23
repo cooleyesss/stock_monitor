@@ -10,7 +10,7 @@ from quant.strategies import mainline
 from quant.strategies.base import _is_hot, _is_st
 from quant.strategies.cash import _sweep_cash
 from quant.strategies.market_gate import _mkt_gate
-from quant.strategies.pool import _pool_best, _pool_upsert
+from quant.strategies.pool import _pool_best, _pool_upsert, _ql_scan_upsert
 
 
 def _rebal_trig(state, rep_date, cal):
@@ -144,7 +144,8 @@ def _rebalance(state, rep_date, cal, dry, idx_bars=None, scan=None):
         sel = scan
     else:
         try:
-            sel = mainline.select(held=held, cool_dates=state.get("last_sell", {}))
+            sel = mainline.select(held=held, cool_dates=state.get("last_sell", {}),
+                                  rep_date=rep_date)
         except Exception as e:
             print("[量化] 选股失败:", e)
             account.append_log(f"{rep_date} 选股失败: {e}", dry=dry)
@@ -187,6 +188,9 @@ def _rebalance(state, rep_date, cal, dry, idx_bars=None, scan=None):
         # (好机会旁路复用前置扫描时passing已入池, 跳过防hits双计)
         if scan is None:
             _pool_upsert(state, sel.get("passing") or [], rep_date)
+            # 潜龙战法(2026-12-21): 调仓日同样先扫描入池打标, 参与本次择优建仓
+            _ql_scan_upsert(state, rep_date, sel.get("universe") or [],
+                            idx_bars=idx_bars, dry=dry)
         best, zt_on = _pool_best(state, cal, rep_date)
         sel["zt_mkt"] = zt_on
         if gate_ok:

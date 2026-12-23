@@ -12,6 +12,7 @@ body{margin:0;font:14px/1.55 -apple-system,"Segoe UI","Microsoft YaHei",sans-ser
 a{color:var(--accent);text-decoration:none}
 .topbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 20px;background:var(--panel);color:var(--heading);position:sticky;top:0;z-index:50;border-bottom:1px solid var(--border)}
 .topbar h1{font-size:17px;margin:0;font-weight:700;white-space:nowrap}
+.topbar h1 .datatime{font-size:12px;font-weight:500;color:#94a3b8;margin-left:10px;white-space:nowrap}
 .sp{flex:1}
 .topbar .clock{font:13px "Consolas",monospace;color:#94a3b8}
 .topbar .live{font-size:11px;color:#86efac}
@@ -73,6 +74,24 @@ html[data-theme="dark"] .b-rec{background:#2e1065;color:#c4b5fd}
 .market-indicators{display:flex;gap:4px 14px;flex-wrap:wrap;font-size:11px;color:var(--muted);margin-bottom:4px}
 .two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .two>div{min-width:0;overflow-x:auto}
+/* 2026-12-22 ttrade 顶部: 左侧概览四格缩半, 右侧=做T计划(上)+今日成交(下) */
+.topgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-bottom:14px;align-items:stretch}
+.topgrid .card{margin-bottom:0}
+.topgrid .left-col{display:flex;flex-direction:column;gap:10px;min-width:0}
+.topgrid .left-col .two{gap:10px}
+.topgrid .right-col{display:flex;flex-direction:column;gap:10px;min-width:0}
+.topgrid .right-col .card{display:flex;flex-direction:column;min-height:0}
+.topgrid .right-col .card.plan-card{flex:1.5}
+.topgrid .right-col .card.trade-card{flex:1}
+.topgrid .right-col .rscroll{overflow:auto;flex:1;min-height:70px}
+.topgrid .compact{padding:9px 12px}
+.topgrid .compact h3{font-size:12px;margin:0 0 4px}
+.topgrid .compact .chart{height:110px}
+.mini-kpis{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.mini-kpis .kpi{padding:5px 8px;border-radius:7px}
+.mini-kpis .kpi .l{font-size:10px}
+.mini-kpis .kpi .v{font-size:14px;margin-top:1px}
+.mini-kpis .kpi .d{font-size:10px;margin-top:1px;line-height:1.35}
 .home-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
 .home-grid.single{grid-template-columns:1fr}
 .home-grid>.card{margin-bottom:0}
@@ -133,7 +152,7 @@ html[data-theme="dark"] .b-rec{background:#2e1065;color:#c4b5fd}
 </head>
 <body>
 <div class="topbar">
-  <h1>📈 实时看板</h1>
+  <h1>📈 实时看板 <span id="data-time" class="datatime" title="最新实时行情数据时间(来自行情快照)">最新数据 --</span></h1>
   <span class="sp"></span>
   <span class="clock" id="clock"></span>
   <span class="live" id="live" title="等待刷新">●</span>
@@ -148,16 +167,6 @@ html[data-theme="dark"] .b-rec{background:#2e1065;color:#c4b5fd}
 </div>
 
 <div class="toolbar">
-  <label>区间:</label>
-  <select id="range" onchange="onRangeChange()">
-    <option value="today" selected>当天</option>
-    <option value="this_week">本周</option>
-    <option value="this_month">本月</option>
-    <option value="custom">自定义</option>
-  </select>
-  <button class="sm" onclick="applyPeriod()">应用</button>
-  <button class="sm gray" id="customEdit" style="display:none" onclick="openPeriodDialog()">设置自定义</button>
-  <span class="small muted" id="rangeLabel"></span>
   <span class="sp"></span>
   <span class="small muted">盘中每 10s 自动刷新 ttrade / quant</span>
 </div>
@@ -255,7 +264,7 @@ function dayLabelCell(labels){
 
 // ============ 状态 ============
 const S={tab:'home',period:{range:'today',start:'',end:'',label:'当天'},marketIndicators:(()=>{try{const v=JSON.parse(localStorage.getItem('mktIndicators')||'null');if(Array.isArray(v)&&v.length)return v;}catch(e){}return ['macd'];})(),
-  market:null,mainline:null,ttrade:null,quant:null,history:null,charts:{}};
+  market:null,mainline:null,ttrade:null,quant:null,history:null,charts:{},watchDraft:''};
 function setTheme(theme){
   document.documentElement.dataset.theme=theme;
   try{localStorage.setItem('dashboard-theme',theme);}catch(e){}
@@ -279,7 +288,9 @@ async function getJSON(url){
 }
 async function loadMarket(){S.market=await getJSON('/api/market');if(S.tab==='home')renderHome();}
 async function loadMainline(){S.mainline=await getJSON('/api/mainline');if(S.tab==='home')renderHome();}
-async function loadTtrade(){S.ttrade=await getJSON('/api/ttrade');const live=document.getElementById('live');live.textContent='●';live.title='最近刷新 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});if(S.tab==='ttrade')renderTtrade();}
+let _ttradeSeq=0;
+function _setDataTime(ts){const el=document.getElementById('data-time');if(!el)return;if(ts==null||!isFinite(ts)){el.textContent='最新数据 --';return;}const d=new Date(ts*1000),p=n=>String(n).padStart(2,'0');el.textContent='最新数据 '+d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());}
+async function loadTtrade(){const seq=++_ttradeSeq;const d=await getJSON('/api/ttrade?t='+Date.now());if(seq!==_ttradeSeq)return;/* 丢弃过期响应: 10s轮询与增删关注并发时, 旧响应不再覆盖新数据 */S.ttrade=d;_setDataTime(d&&d.data_ts);const live=document.getElementById('live');live.textContent='●';live.title='最近刷新 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});if(S.tab==='ttrade')renderTtrade();}
 async function loadQuant(){S.quant=await getJSON('/api/quant');if(S.tab==='quant')renderQuant();}
 async function loadHistory(){
   const p=S.period;let q='?range='+p.range;
@@ -474,11 +485,9 @@ function renderHome(){
     h+=`</div>`;
   }
   h+=`</div>`;
-  h+=`<div id="panel-history"></div>`;
   document.getElementById('pane-home').innerHTML=h;
   drawChartSH(m);
   drawMainline(ml);
-  renderHistory();
 
 }
 
@@ -710,74 +719,109 @@ function drawMainline(ml){
 }
 
 // ============ ttrade ============
+// 实时持仓 / 关注个股 共用行渲染(2026-12-22: 关注个股与实时持仓同格式同指标, 无持仓字段)
+// 2026-12-22 列压缩: 现价+支撑/压力 一框, 今涨+今盈亏 一框, 浮动盈亏+盈亏比 一框, v3环境纵排
+const POS_HEAD='<th>代码</th><th>名称</th><th>持股</th><th>成本</th><th>现价/支撑/压力</th><th>日级标签</th><th>盘中量价</th><th>今涨/今盈亏</th><th>市值</th><th>盈亏</th><th>v3环境</th><th>T状态</th>';
+function posRowHtml(p,isWatch){
+  const env=p.env||{};const envBadges=[];
+  if(env.weak)envBadges.push('<span class="badge b-bear">弱</span>');
+  if(env.flat)envBadges.push('<span class="badge b-neutral">平</span>');
+  if(env.one_way_dn)envBadges.push('<span class="badge b-bear">单边下</span>');
+  if(env.gap!=null)envBadges.push(`<span class="badge b-neutral">gap${FMT.pct(env.gap)}</span>`);
+  const envTag=envBadges.join('');
+  let legTag='';
+  if(p.leg){const f=p.leg.fills||[];legTag=`<span class="badge b-str">反T未回补 ${p.leg.sell_price}(${f.filter(Boolean).length}/${f.length})</span>`;}
+  else if(p.idle)legTag='<span class="badge b-neutral">空闲</span>';
+  if(p.spike_peak!=null)legTag+=`<span class="badge b-weak">峰顶${p.spike_peak}</span>`;
+  // 支撑/压力位: 与量化报告同口径(支撑=MA20, 压力=20日高), 附距现价偏离
+  const lv=p.levels||{};
+  const gapTxt=(v)=>{const n=Number(v);if(!n||!p.last_price)return '';
+    const g=(n/p.last_price-1)*100;return ` ${g>=0?'+':''}${g.toFixed(1)}%`;};
+  const supTxt=lv.sup1!=null?`<span class="down" title="核心支撑(MA20) ${FMT.num(lv.sup1)}${lv.sup2!=null?' · 强支撑(20日低) '+FMT.num(lv.sup2):''}">${FMT.num(lv.sup1)}${gapTxt(lv.sup1)}</span>`:'-';
+  const resTxt=lv.res1!=null?`<span class="up" title="压力(20日高) ${FMT.num(lv.res1)}${lv.res2!=null?' · 强压力(60日高) '+FMT.num(lv.res2):''}">${FMT.num(lv.res1)}${gapTxt(lv.res1)}</span>`:'-';
+  // 现价/支撑/压力 合一框
+  const pxCell=`<div><b>现 ${FMT.num(p.last_price)}</b></div><div class="small muted">支 ${supTxt}</div><div class="small muted">压 ${resTxt}</div>`;
+  // 日级全量标签(2026-12-15): 分组同时展示, 悬停可复核标准量比/含当日均量线
+  const labCell=dayLabelCell(p.labels);
+  // 盘中实时量价标签(2026-12-14): 实时pct+量比, 未收盘仅供参考, 与日级互补
+  const ilab=(p.labels||{}).intra;
+  const _ic=(l)=>{ if(!l) return 'b-neutral'; if(l.indexOf('上涨')>=0||l.indexOf('大涨')>=0||l.indexOf('齐升')>=0||l.indexOf('价涨')>=0) return 'b-str'; if(l.indexOf('下跌')>=0||l.indexOf('大跌')>=0||l.indexOf('齐跌')>=0||l.indexOf('价跌')>=0) return 'b-bear'; if(l.indexOf('滞涨')>=0) return 'b-weak'; return 'b-neutral'; };
+  const _vrTxt=p.vr!=null?(' · 量比'+FMT.num(p.vr)):'';
+  const intraCell=ilab?`<span class="badge ${_ic(ilab)}" title="盘中实时量价(未收盘, 仅供参考)${_vrTxt} · 涨跌${FMT.pct(p.day_pct)}">${esc(ilab)}</span>`:'<span class="muted" title="实时行情缺失">-</span>';
+  const dash='-';
+  // 今涨/今盈亏 合一框
+  const pnlCell=`<div class="${FMT.cls(p.day_pct)}"><b>${FMT.pct(p.day_pct)}</b></div><div class="${FMT.cls(p.day_pnl)}">${isWatch?dash:FMT.money(p.day_pnl)}</div>`;
+  // 浮动盈亏/盈亏比 合一框
+  const fltCell=`<div class="${FMT.cls(p.floating_pnl)}">${isWatch?dash:FMT.money(p.floating_pnl)}</div><div class="${FMT.cls(p.pct)}">${isWatch?dash:FMT.pct(p.pct)}</div>`;
+  // v3环境标签纵排
+  const envCell=envTag?`<div style="display:flex;flex-direction:column;gap:2px;align-items:flex-start">${envBadges.join('')}</div>`:dash;
+  return `<tr style="cursor:pointer" onclick="selectStock('${esc(p.code)}')"><td>${esc(p.code)}</td><td class="cn">${esc(p.name)}</td><td>${isWatch?dash:esc(p.shares)}</td><td>${isWatch?dash:FMT.num(p.cost)}</td>
+    <td style="white-space:nowrap">${pxCell}</td><td class="cn">${labCell}</td><td class="cn">${intraCell}</td>
+    <td style="white-space:nowrap">${pnlCell}</td><td>${isWatch?dash:FMT.money(p.market_value)}</td><td style="white-space:nowrap">${fltCell}</td>
+    <td class="cn">${envCell}</td><td class="cn" style="white-space:normal;min-width:160px">${legTag||dash}</td>${isWatch?`<td><button class="sm gray" onclick="event.stopPropagation();removeWatch('${esc(p.code)}')">移除</button></td>`:''}</tr>`;
+}
 function renderTtrade(){
   const t=S.ttrade;let h='';
   let oldStk=null,stkCardHtml='';
   if(!t){document.getElementById('pane-ttrade').innerHTML='<div class="card">加载中…</div>';return;}
   if(t.error){h+=`<div class="card">数据暂缺: ${esc(t.error)}</div>`;}
   else{
-    h+=`<div class="kpis">
-      <div class="kpi"><div class="l">总资产</div><div class="v">${FMT.money(t.total_asset)}</div><div class="d">现金 ${FMT.money(t.cash)}</div></div>
-      <div class="kpi"><div class="l">今日净T盈亏</div><div class="v ${FMT.cls(t.today_pnl_net)}">${FMT.money(t.today_pnl_net)}</div><div class="d">已实现 ${FMT.money(t.today_realized)} · 浮动 ${FMT.money(t.today_floating)} · 费 ${FMT.money(t.today_fees)}</div></div>
-      <div class="kpi"><div class="l">今日成交</div><div class="v">${esc(t.today_trades_count)}</div><div class="d">未回补腿 ${(t.unclosed_legs||[]).length}</div></div>
-      <div class="kpi"><div class="l">累计净T盈亏</div><div class="v ${FMT.cls(t.cum_net)}">${FMT.money(t.cum_net)}</div><div class="d">相对基准 ${t.account_pnl_vs_baseline!=null?('<span class="'+FMT.cls(t.account_pnl_vs_baseline)+'">'+FMT.money(t.account_pnl_vs_baseline)+'</span>'):'-'}</div></div>
-    </div>`;
-    // 账户概况·资金曲线 + 做T盈亏走势(2026-12-11, 对齐 T 侧日报口径)
+    // 2026-12-22 布局调整: 左侧=账户/盈亏概览四格(高度缩半), 右侧=做T计划(上)+今日成交(下)
     const ov=t.overview||{};
-    h+=`<div class="two">
-      <div class="card"><h3>每日总资产(收盘估值) <span class="sub">近30个交易日 · 持仓 ${esc(ov.hold_n??(t.positions||[]).length)} 只</span></h3>
-        <div class="chart" id="chart-t-asset" style="height:220px"></div></div>
-      <div class="card"><h3>账户概况</h3>
-        <div class="kpis" style="grid-template-columns:1fr 1fr">
-          <div class="kpi"><div class="l">当前总资产</div><div class="v">${FMT.money(ov.total_asset)}</div><div class="d">较昨日 <span class="${FMT.cls(ov.day_chg)}">${FMT.money(ov.day_chg)}</span></div></div>
-          <div class="kpi"><div class="l">可用现金</div><div class="v">${FMT.money(ov.cash)}</div><div class="d">累计费用 ${FMT.money(ov.cum_fee)}</div></div>
-        </div></div>
-    </div>`;
-    h+=`<div class="two">
-      <div class="card"><h3>每日净T盈亏 <span class="sub">已扣费 · 红正绿负</span></h3>
-        <div class="chart" id="chart-t-pnl" style="height:220px"></div></div>
-      <div class="card"><h3>做T概览</h3>
-        <div class="kpis" style="grid-template-columns:1fr 1fr">
-          <div class="kpi"><div class="l">今日净T盈亏</div><div class="v ${FMT.cls(ov.today_net)}">${FMT.money(ov.today_net)}</div><div class="d">已回补 ${FMT.money(ov.today_realized)} · 未回补浮动 ${FMT.money(ov.today_floating)} · 费 ${FMT.money(ov.today_fees)}</div></div>
-          <div class="kpi"><div class="l">累计净T盈亏</div><div class="v ${FMT.cls(ov.cum_net)}">${FMT.money(ov.cum_net)}</div><div class="d">较昨日 ${FMT.money((ov.cum_net||0)-(ov.prev_cum_net||0))}</div></div>
-          <div class="kpi"><div class="l">今日净T次数</div><div class="v">${esc(ov.today_buy)} 买 : ${esc(ov.today_sell)} 卖</div><div class="d">未回补腿 ${esc(ov.today_unclosed)}</div></div>
-          <div class="kpi"><div class="l">历史胜率</div><div class="v">${ov.win_rate!=null?ov.win_rate+'%':'-'}</div><div class="d">${esc(ov.win_days||0)}/${esc(ov.trade_days||0)} 个交易日为正</div></div>
-        </div></div>
+    const planRowsHtml=(t.plan||[]).map(p=>`<tr><td>${esc(p['代码'])}</td><td class="cn">${esc(p['名称'])}</td><td>${esc(p['低吸下限'])}-${esc(p['低吸上限'])}</td><td>${esc(p['高抛下限'])}-${esc(p['高抛上限'])}</td><td>${esc(p['止损线'])}</td><td>${esc(p['T量'])}</td></tr>`).join('');
+    const tradeRowsHtml=(t.today_trades||[]).map(r=>{
+      const noteTxt=r.note||'';
+      const noteIcon=noteTxt?`<span title="${esc(noteTxt)}" style="cursor:help;display:inline-block;width:14px;height:14px;line-height:12px;text-align:center;border-radius:50%;border:1.5px solid #2563eb;color:#2563eb;font-size:10px;font-weight:bold;margin-right:4px;vertical-align:middle;user-select:none">i</span>`:'';
+      return `<tr><td>${esc(r.time)}</td><td class="cn">${esc(r.name)}</td><td class="cn">${esc(r.side_txt)}</td><td>${esc(r.qty)}</td><td>${FMT.num(r.price)}</td><td class="cn" style="white-space:normal;min-width:180px">${noteIcon}${esc(noteTxt)}</td></tr>`;
+    }).join('');
+    h+=`<div class="topgrid">
+      <div class="left-col">
+        <div class="two">
+          <div class="card compact"><h3>每日总资产(收盘估值) <span class="sub">近30个交易日 · 持仓 ${esc(ov.hold_n??(t.positions||[]).length)} 只</span></h3>
+            <div class="chart" id="chart-t-asset"></div></div>
+          <div class="card compact"><h3>账户概况</h3>
+            <div class="mini-kpis">
+              <div class="kpi"><div class="l">当前总资产</div><div class="v">${FMT.money(ov.total_asset)}</div><div class="d">较昨日 <span class="${FMT.cls(ov.day_chg)}">${FMT.money(ov.day_chg)}</span></div></div>
+              <div class="kpi"><div class="l">可用现金</div><div class="v">${FMT.money(ov.cash)}</div><div class="d">累计费用 ${FMT.money(ov.cum_fee)}</div></div>
+            </div></div>
+        </div>
+        <div class="two">
+          <div class="card compact"><h3>每日净T盈亏 <span class="sub">已扣费 · 红正绿负</span></h3>
+            <div class="chart" id="chart-t-pnl"></div></div>
+          <div class="card compact"><h3>做T概览</h3>
+            <div class="mini-kpis">
+              <div class="kpi"><div class="l">今日净T盈亏</div><div class="v ${FMT.cls(ov.today_net)}">${FMT.money(ov.today_net)}</div><div class="d">已回补 ${FMT.money(ov.today_realized)} · 未回补浮动 ${FMT.money(ov.today_floating)} · 费 ${FMT.money(ov.today_fees)}</div></div>
+              <div class="kpi"><div class="l">累计净T盈亏</div><div class="v ${FMT.cls(ov.cum_net)}">${FMT.money(ov.cum_net)}</div><div class="d">较昨日 ${FMT.money((ov.cum_net||0)-(ov.prev_cum_net||0))}</div></div>
+              <div class="kpi"><div class="l">今日净T次数</div><div class="v">${esc(ov.today_buy)} 买 : ${esc(ov.today_sell)} 卖</div><div class="d">未回补腿 ${esc(ov.today_unclosed)}</div></div>
+              <div class="kpi"><div class="l">历史胜率</div><div class="v">${ov.win_rate!=null?ov.win_rate+'%':'-'}</div><div class="d">${esc(ov.win_days||0)}/${esc(ov.trade_days||0)} 个交易日为正</div></div>
+            </div></div>
+        </div>
+      </div>
+      <div class="right-col">
+        <div class="card plan-card"><h3>做T计划 <span class="sub">9:25 生成, 每轮重读</span></h3>
+          <div class="rscroll"><table data-sort="plan"><tr><th>代码</th><th>名称</th><th>低吸区</th><th>高抛区</th><th>止损</th><th>T量</th></tr>${planRowsHtml}</table></div></div>
+        <div class="card trade-card"><h3>今日成交 <span class="sub">${(t.today_trades||[]).length} 笔</span></h3>
+          <div class="rscroll"><table><tr><th>时间</th><th>标的</th><th>方向</th><th>股数</th><th>价</th><th>备注</th></tr>${tradeRowsHtml}</table></div></div>
+      </div>
     </div>`;
     // 持仓表
     const dayPnlSum=(t.positions||[]).reduce((s,p)=>s+(p.day_pnl||0),0);
     h+=`<div class="card"><h3>实时持仓 <span class="sub">${(t.positions||[]).length} 只 · 现价随盘中刷新</span>
       <span class="badge ${FMT.cls(dayPnlSum)}">今日持仓浮动 ${FMT.money(dayPnlSum)}</span></h3>
-      <div style="overflow:auto"><table data-sort="pos"><tr><th>代码</th><th>名称</th><th>持股</th><th>成本</th><th>现价</th><th>支撑</th><th>压力</th><th>日级标签</th><th>盘中量价</th><th>今涨</th><th>今盈亏</th><th>市值</th><th>浮动盈亏</th><th>盈亏比</th><th>v3环境</th><th>T状态</th></tr>`;
-    (t.positions||[]).forEach(p=>{
-      const env=p.env||{};let envTag='';
-      if(env.weak)envTag+='<span class="badge b-bear">弱</span>';
-      if(env.flat)envTag+='<span class="badge b-neutral">平</span>';
-      if(env.one_way_dn)envTag+='<span class="badge b-bear">单边下</span>';
-      if(env.gap!=null)envTag+=`<span class="badge b-neutral">gap${FMT.pct(env.gap)}</span>`;
-      let legTag='';
-      if(p.leg){const f=p.leg.fills||[];legTag=`<span class="badge b-str">反T未回补 ${p.leg.sell_price}(${f.filter(Boolean).length}/${f.length})</span>`;}
-      else if(p.idle)legTag='<span class="badge b-neutral">空闲</span>';
-      if(p.spike_peak!=null)legTag+=`<span class="badge b-weak">峰顶${p.spike_peak}</span>`;
-      // 支撑/压力位: 与量化报告同口径(支撑=MA20, 压力=20日高), 附距现价偏离
-      const lv=p.levels||{};
-      const gapTxt=(v)=>{const n=Number(v);if(!n||!p.last_price)return '';
-        const g=(n/p.last_price-1)*100;return `<span class="small muted"> ${g>=0?'+':''}${g.toFixed(1)}%</span>`;};
-      const supCell=lv.sup1!=null?`<span class="down" title="核心支撑(MA20) ${FMT.num(lv.sup1)}${lv.sup2!=null?' · 强支撑(20日低) '+FMT.num(lv.sup2):''}">${FMT.num(lv.sup1)}${gapTxt(lv.sup1)}</span>`:'-';
-      const resCell=lv.res1!=null?`<span class="up" title="压力(20日高) ${FMT.num(lv.res1)}${lv.res2!=null?' · 强压力(60日高) '+FMT.num(lv.res2):''}">${FMT.num(lv.res1)}${gapTxt(lv.res1)}</span>`:'-';
-      // 日级全量标签(2026-12-15): 分组同时展示, 悬停可复核标准量比/含当日均量线
-      const labCell=dayLabelCell(p.labels);
-      // 盘中实时量价标签(2026-12-14): 实时pct+量比, 未收盘仅供参考, 与日级互补
-      const ilab=(p.labels||{}).intra;
-      const _ic=(l)=>{ if(!l) return 'b-neutral'; if(l.indexOf('上涨')>=0||l.indexOf('大涨')>=0||l.indexOf('齐升')>=0||l.indexOf('价涨')>=0) return 'b-str'; if(l.indexOf('下跌')>=0||l.indexOf('大跌')>=0||l.indexOf('齐跌')>=0||l.indexOf('价跌')>=0) return 'b-bear'; if(l.indexOf('滞涨')>=0) return 'b-weak'; return 'b-neutral'; };
-      const _vrTxt=p.vr!=null?(' · 量比'+FMT.num(p.vr)):'';
-      const intraCell=ilab?`<span class="badge ${_ic(ilab)}" title="盘中实时量价(未收盘, 仅供参考)${_vrTxt} · 涨跌${FMT.pct(p.day_pct)}">${esc(ilab)}</span>`:'<span class="muted" title="实时行情缺失">-</span>';
-    h+=`<tr style="cursor:pointer" onclick="selectStock('${esc(p.code)}')"><td>${esc(p.code)}</td><td class="cn">${esc(p.name)}</td><td>${esc(p.shares)}</td><td>${FMT.num(p.cost)}</td><td>${FMT.num(p.last_price)}</td>
-        <td>${supCell}</td><td>${resCell}</td><td class="cn">${labCell}</td><td class="cn">${intraCell}</td>
-        <td class="${FMT.cls(p.day_pct)}"><b>${FMT.pct(p.day_pct)}</b></td><td class="${FMT.cls(p.day_pnl)}">${FMT.money(p.day_pnl)}</td>
-        <td>${FMT.money(p.market_value)}</td><td class="${FMT.cls(p.floating_pnl)}">${FMT.money(p.floating_pnl)}</td><td class="${FMT.cls(p.pct)}">${FMT.pct(p.pct)}</td>
-        <td>${envTag}</td><td class="cn" style="white-space:normal;min-width:160px">${legTag||'-'}</td></tr>`;
-    });
+      <div style="overflow:auto"><table data-sort="pos"><tr>${POS_HEAD}</tr>`;
+    (t.positions||[]).forEach(p=>{h+=posRowHtml(p,false);});
+    h+=`</table></div></div>`;
+    // 关注个股(2026-12-22用户需求): 与实时持仓同格式同指标 + 手动添加(股票代码或名称)
+    const wl=t.watch||[];
+    h+=`<div class="card"><h3>关注个股 <span class="sub">${wl.length} 只 · 与实时持仓同指标(无持股/成本/盈亏)</span></h3>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap">
+        <input id="watch-q" placeholder="输入股票代码或名称，如 600519 / 贵州茅台" style="min-width:280px" value="${esc(S.watchDraft||'')}" oninput="S.watchDraft=this.value" onkeydown="if(event.key==='Enter')addWatch()">
+        <button class="sm green" onclick="addWatch()">＋ 添加关注</button>
+        <span class="small muted" id="watch-msg"></span>
+      </div>
+      <div style="overflow:auto"><table data-sort="watch"><tr>${POS_HEAD}<th>操作</th></tr>`;
+    wl.forEach(p=>{h+=posRowHtml(p,true);});
+    if(!wl.length)h+=`<tr><td colspan="13" class="cn muted">暂无关注个股，输入代码或名称后点「添加关注」</td></tr>`;
     h+=`</table></div></div>`;
     // 个股K线卡片先摘下来单独保留, 避免 10s 轮询重建 DOM 时销毁 ECharts 实例
     const oldStkNode=document.getElementById('stk-card');
@@ -794,33 +838,22 @@ function renderTtrade(){
       <div id="stk-chart" style="height:400px"></div>
       <div id="stk-ops" class="mut" style="margin-top:8px;font-size:12px"></div></div>`;
     h+=`<div id="stk-slot"></div>`;
-    // 当日成交 + 计划
-    h+=`<div class="two">
-      <div class="card"><h3>今日成交 <span class="sub">${(t.today_trades||[]).length} 笔</span></h3>
-        <div style="overflow:auto;max-height:240px"><table><tr><th>时间</th><th>标的</th><th>方向</th><th>股数</th><th>价</th><th>备注</th></tr>`;
-    (t.today_trades||[]).forEach(r=>{
-      const noteTxt=r.note||'';
-      const noteIcon=noteTxt?`<span title="${esc(noteTxt)}" style="cursor:help;display:inline-block;width:14px;height:14px;line-height:12px;text-align:center;border-radius:50%;border:1.5px solid #2563eb;color:#2563eb;font-size:10px;font-weight:bold;margin-right:4px;vertical-align:middle;user-select:none">i</span>`:'';
-      h+=`<tr><td>${esc(r.time)}</td><td class="cn">${esc(r.name)}</td><td class="cn">${esc(r.side_txt)}</td><td>${esc(r.qty)}</td><td>${FMT.num(r.price)}</td><td class="cn" style="white-space:normal;min-width:220px">${noteIcon}${esc(noteTxt)}</td></tr>`;
-    });
-    h+=`</table></div></div>
-      <div class="card"><h3>做T计划 <span class="sub">9:25 生成, 每轮重读</span></h3>
-        <div style="overflow:auto;max-height:240px"><table data-sort="plan"><tr><th>代码</th><th>名称</th><th>低吸区</th><th>高抛区</th><th>止损</th><th>T量</th></tr>`;
-    (t.plan||[]).forEach(p=>{h+=`<tr><td>${esc(p['代码'])}</td><td class="cn">${esc(p['名称'])}</td><td>${esc(p['低吸下限'])}-${esc(p['低吸上限'])}</td><td>${esc(p['高抛下限'])}-${esc(p['高抛上限'])}</td><td>${esc(p['止损线'])}</td><td>${esc(p['T量'])}</td></tr>`;});
-    h+=`</table></div></div></div>`;
   }
-  h+=`<div id="panel-history"></div>`;
+  // 10s 轮询重建 DOM 时保留关注输入框的焦点/光标(避免打字被打断)
+  const _ae=document.activeElement;
+  const _wf=_ae&&_ae.id==='watch-q';
+  const _ws=_wf?_ae.selectionStart:null,_we=_wf?_ae.selectionEnd:null;
   const savedCharts=detachCharts(['chart-t-asset','chart-t-pnl']);
   document.getElementById('pane-ttrade').innerHTML=h;
   restoreCharts(savedCharts);
   reapplySorts();
+  if(_wf){const ni=document.getElementById('watch-q');if(ni){ni.focus();try{ni.setSelectionRange(_ws,_we);}catch(e){}}}
   // 把保留的 K 线卡片放回占位; 首次进入则插入新卡片
   const stkSlot=document.getElementById('stk-slot');
   if(stkSlot){
     if(oldStk)stkSlot.replaceWith(oldStk);
     else if(stkCardHtml)stkSlot.outerHTML=stkCardHtml;
   }
-  renderHistory();
 
   // 图表健在就不重建(10s 轮询不打断 hover); 首次或实例失效才重绘
   const chartDom=document.getElementById('stk-chart');
@@ -833,6 +866,44 @@ function renderTtrade(){
   drawTCharts(t);
   // 图表容器已不存在时释放实例, 防止脱离文档后持续监听鼠标事件
   if(!document.getElementById('stk-chart')&&_stkChart){_stkChart.dispose();_stkChart=null;}
+}
+
+// ============ 关注个股: 手动添加/移除(2026-12-22) ============
+async function addWatch(){
+  const el=document.getElementById('watch-q');
+  const q=(el?el.value:(S.watchDraft||'')).trim();
+  const msg=document.getElementById('watch-msg');
+  if(!q){if(msg)msg.textContent='请输入股票代码或名称';toast('请输入股票代码或名称');return;}
+  if(msg)msg.textContent='添加中…';
+  try{
+    const r=await fetch('/api/ttrade/watch/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({q})});
+    const d=await r.json();
+    if(!d.ok){if(msg)msg.textContent=d.msg||'添加失败';toast(d.msg||'添加失败');return;}
+    S.watchDraft='';
+    toast('已添加关注: '+d.name+'('+d.code+')');
+    // 立即本地插入占位行(不等 /api/ttrade 数秒), 随后 loadTtrade 回填完整指标
+    if(S.ttrade&&Array.isArray(S.ttrade.watch)&&!S.ttrade.watch.some(w=>w.code===d.code)){
+      S.ttrade.watch.push({code:d.code,name:d.name,shares:null,cost:null,last_price:'-',market_value:null,floating_pnl:null,pct:null,day_pct:null,prev_close:null,day_pnl:null,env:{},leg:null,spike_peak:null,idle:false,levels:null,labels:null,vr:null});
+      if(S.tab==='ttrade')renderTtrade();
+    }
+    await loadTtrade();
+  }catch(e){if(msg)msg.textContent='请求失败: '+e;toast('添加失败');}
+}
+async function removeWatch(code){
+  if(!confirm('从关注列表移除 '+code+' ?'))return;
+  try{
+    const r=await fetch('/api/ttrade/watch/remove',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});
+    const d=await r.json();
+    if(d.ok){
+      toast('已移除 '+code);
+      // 立即从本地列表移除并重绘, 再 loadTtrade 校准
+      if(S.ttrade&&Array.isArray(S.ttrade.watch)){
+        S.ttrade.watch=S.ttrade.watch.filter(w=>w.code!==code);
+        if(S.tab==='ttrade')renderTtrade();
+      }
+      await loadTtrade();
+    }else toast(d.msg||'移除失败');
+  }catch(e){toast('移除失败');}
 }
 
 // ============ 个股日K + 做T操作点(ECharts) ============
@@ -1016,23 +1087,37 @@ function renderQuant(){
     });
     if(!(q.candidate_pool||[]).length)h+='<tr><td colspan="12" class="cn muted">候选池为空</td></tr>';
     h+=`</table></div></div>`;
-    h+=`<div class="two">
-      <div class="card"><h3>今日计划/信号 <span class="sub">${(q.today_plan||[]).length} 条</span></h3>
-        <div style="overflow:auto;max-height:240px"><table><tr><th>代码</th><th>名称</th><th>动作</th><th>状态</th><th>价</th><th>原因</th><th>备注</th></tr>`;
-    (q.today_plan||[]).forEach(r=>{h+=`<tr><td>${esc(r.code)}</td><td class="cn">${esc(r.name||'-')}</td><td>${esc(r.act)}</td><td>${esc(r.status)}</td><td>${FMT.num(r.price)}</td><td class="cn">${esc(r.reason)}</td><td class="cn" style="white-space:normal">${esc(r.note)}</td></tr>`;});
-    h+=`</table></div></div>
-      <div class="card"><h3>今日成交 <span class="sub">${(q.today_trades||[]).length} 笔</span></h3>
-        <div style="overflow:auto;max-height:240px"><table><tr><th>日期</th><th>代码</th><th>名称</th><th>方向</th><th>股数</th><th>价格</th><th>原因</th></tr>`;
-    (q.today_trades||[]).forEach(r=>{h+=`<tr><td>${esc(r.date)}</td><td>${esc(r.code)}</td><td class="cn">${esc(r.name||'-')}</td><td>${esc(r.side)}</td><td>${esc(r.qty)}</td><td>${FMT.num(r.price)}</td><td class="cn">${esc(r.reason)}</td></tr>`;});
-    h+=`</table></div></div></div>`;
+    // 今日计划/成交合并表(2026-12-17): 计划与成交合成一张表, 已成交计划不再重复列一条
+    h+=`<div class="card"><h3>今日计划/成交 <span class="sub">计划 ${(q.today_plan||[]).length} 条 · 成交 ${(q.today_trades||[]).length} 笔</span></h3>
+      <div class="tablewrap" style="max-height:260px;overflow:auto"><table><tr><th>时间</th><th>代码</th><th>名称</th><th>动作</th><th>状态</th><th>股数</th><th>价格</th><th>金额</th><th>原因</th><th>备注</th></tr>`;
+    (q.today_flow||[]).forEach(r=>{
+      const stc=r.status==='filled'?'b-str':(r.status==='cancelled'?'b-neutral':'b-rec');
+      h+=`<tr><td>${esc(r.ts||'-')}</td><td>${esc(r.code)}</td><td class="cn">${esc(r.name||'-')}</td><td class="cn">${esc(r.act_cn||r.act||'-')}</td>
+        <td class="cn"><span class="badge ${stc}">${esc(r.status_cn||r.status||'-')}</span></td>
+        <td>${r.qty!=null&&r.qty!==''?esc(r.qty):'-'}</td><td>${FMT.num(r.price)}</td><td>${FMT.money(r.amount)}</td>
+        <td class="cn" style="white-space:normal">${esc(r.reason||'-')}</td><td class="cn" style="white-space:normal">${esc(r.note||'-')}</td></tr>`;
+    });
+    if(!(q.today_flow||[]).length)h+='<tr><td colspan="10" class="cn muted">今日暂无计划/成交</td></tr>';
+    h+=`</table></div></div>`;
+    // 历史清仓记录: 成交流水还原每轮建仓→清仓
+    h+=`<div class="card"><h3>历史清仓记录 <span class="sub">共 ${(q.closed_history||[]).length} 笔 · 按清仓日倒序</span></h3>
+      <div class="tablewrap" style="max-height:360px;overflow:auto"><table><tr><th>清仓日期</th><th>代码</th><th>名称</th><th>建仓日</th><th>持有天数</th><th>股数</th><th>买入均价</th><th>卖出均价</th><th>盈亏</th><th>盈亏比</th><th>原因</th></tr>`;
+    (q.closed_history||[]).forEach(r=>{
+      h+=`<tr><td>${esc(r.date||'-')}</td><td>${esc(r.code)}</td><td class="cn"><b>${esc(r.name||'-')}</b></td>
+        <td>${esc(r.open_date||'-')}</td>
+        <td>${r.hold_days!=null?esc(r.hold_days):'-'}</td><td>${esc(r.qty)}</td>
+        <td>${FMT.num(r.buy_price)}</td><td>${FMT.num(r.sell_price)}</td>
+        <td class="${FMT.cls(r.pnl)}">${FMT.money(r.pnl)}</td><td class="${FMT.cls(r.pnl_pct)}">${FMT.pct(r.pnl_pct)}</td>
+        <td class="cn" style="white-space:normal">${esc(r.reason||'-')}</td></tr>`;
+    });
+    if(!(q.closed_history||[]).length)h+='<tr><td colspan="11" class="cn muted">暂无清仓记录</td></tr>';
+    h+=`</table></div></div>`;
   }
-  h+=`<div id="panel-history"></div>`;
   const savedCharts=detachCharts(['chart-q-eq']);
   document.getElementById('pane-quant').innerHTML=h;
   restoreCharts(savedCharts);
   reapplySorts();
   drawQuantCharts(q);
-  renderHistory();
 
 }
 
@@ -1043,19 +1128,20 @@ function drawTCharts(t){
   const dh=(t.daily_history||[]);
   const dates=dh.map(d=>String(d.date||'').slice(5));
   if(dh.length&&document.getElementById('chart-t-asset')){
-    mountChart('chart-t-asset',{animation:false,grid:{left:52,right:14,top:20,bottom:24},
-      xAxis:{type:'category',data:dates,axisLabel:{fontSize:10},axisTick:{show:false}},
-      yAxis:{type:'value',scale:true,axisLabel:{fontSize:10,formatter:v=>(v/1e4).toFixed(1)+'万'}},
+    // 2026-12-22 缩半(110px): 压缩 grid 边距, 字号调小
+    mountChart('chart-t-asset',{animation:false,grid:{left:42,right:10,top:10,bottom:18},
+      xAxis:{type:'category',data:dates,axisLabel:{fontSize:9},axisTick:{show:false}},
+      yAxis:{type:'value',scale:true,axisLabel:{fontSize:9,formatter:v=>(v/1e4).toFixed(1)+'万'}},
       tooltip:{trigger:'axis',valueFormatter:v=>FMT.money(v)},
-      series:[{id:'t-asset-line',type:'line',data:dh.map(d=>d.total_asset),smooth:true,symbol:'circle',symbolSize:3,
-        lineStyle:{color:'#3b82f6',width:2},itemStyle:{color:'#3b82f6'},
+      series:[{id:'t-asset-line',type:'line',data:dh.map(d=>d.total_asset),smooth:true,symbol:'circle',symbolSize:2,
+        lineStyle:{color:'#3b82f6',width:1.5},itemStyle:{color:'#3b82f6'},
         areaStyle:{color:'rgba(59,130,246,.10)'}}]});
     updateTAssetMark(ov.total_asset);
   }
   if(dh.length&&document.getElementById('chart-t-pnl')){
-    mountChart('chart-t-pnl',{animation:false,grid:{left:52,right:14,top:16,bottom:24},
-      xAxis:{type:'category',data:dates,axisLabel:{fontSize:10},axisTick:{show:false}},
-      yAxis:{type:'value',axisLabel:{fontSize:10}},
+    mountChart('chart-t-pnl',{animation:false,grid:{left:42,right:10,top:10,bottom:18},
+      xAxis:{type:'category',data:dates,axisLabel:{fontSize:9},axisTick:{show:false}},
+      yAxis:{type:'value',axisLabel:{fontSize:9}},
       tooltip:{trigger:'axis',valueFormatter:v=>FMT.money(v)},
       series:[{type:'bar',barWidth:'60%',
         data:dh.map(d=>({value:d.t_pnl_net||0,
@@ -1345,7 +1431,7 @@ function resizeCharts(){
 }
 initTheme();
 clock();setInterval(clock,1000);
-loadMarket();loadMainline();loadTtrade();loadQuant();applyPeriod();
+loadMarket();loadMainline();loadTtrade();loadQuant();
 setInterval(tick,10000);
 setInterval(()=>{loadMarket();loadMainline();},30000);
 window.addEventListener('resize',resizeCharts);

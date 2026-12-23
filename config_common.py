@@ -136,6 +136,9 @@ QMT_USERDATA_DIR = os.environ.get(
     "QMT_USERDATA_DIR", os.path.join(QMT_CLIENT_DIR, "userdata_mini"))
 QMT_ACCOUNT_ID = os.environ.get("QMT_ACCOUNT_ID", "")  # 资金账号; 留空=只做行情不查账户
 QMT_SESSION_ID = int(os.environ.get("QMT_SESSION_ID", "20261215"))
+QMT_QUOTE_PRIORITY = True     # 实时行情QMT优先(未连接/失败自动降级东财->新浪)
+QMT_STATUS_TTL = 10.0         # QMT连接状态判断缓存秒数(避免行情热路径反复探测)
+QUOTE_MAX_AGE_SEC = 120       # 行情时效上限(秒): 旧快照兜底/执行端仅接受距今<=该值的有效行情
 
 # ---------------- 微信推送(PushPlus) ----------------
 PUSHPLUS_TOKEN = ""         # PushPlus 推送令牌(个性化, 在 config_local.py 配置; 留空=不推送)

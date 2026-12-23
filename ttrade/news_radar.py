@@ -274,16 +274,16 @@ def _save_history(hist):
 
 
 def score_at(code, on_date, hist=None):
-    """截至on_date(含)最近一次汇总中该股的隔夜新闻情绪分(-2..+2)与条数; 无记录=(0,0)
-    (SVM日频训练的新闻特征; 8:45生成, 9:00训练可用, 严格无未来函数)"""
+    """on_date 当日的隔夜新闻情绪分(-2..+2)与相关条数; 无记录=(0,0)
+    (SVM日频训练的新闻特征; 8:45生成, 9:00训练可用, 严格无未来函数)
+    2026-12-18 修正:
+      - 严格按当日键取值: 缺失日不再前向填充旧分数, 按无新闻=(0,0)处理
+      - 只信任 v2 新口径(相关标题过滤+均值聚合); 旧版饱和+2记录视为无效=(0,0)"""
     hist = hist if hist is not None else load_history()
-    best = None
-    for d in hist:
-        if d <= str(on_date)[:10] and (best is None or d > best):
-            best = d
-    if not best:
+    rec = hist.get(str(on_date)[:10])
+    if not rec or int(rec.get("v", 1) or 1) < 2:
         return 0.0, 0
-    s = ((hist[best].get("stocks") or {}).get(code)) or {}
+    s = ((rec.get("stocks") or {}).get(code)) or {}
     return float(s.get("score", 0) or 0), int(s.get("hits", 0) or 0)
 
 
@@ -306,12 +306,13 @@ def morning_brief(now, state, tplan, dry=False):
            if _codes_of_item(it) & holding
            or any(n[:2] in it["title"] + it["summary"][:80] for n in names.values()
                   if len(n) >= 2)]
-    rec = {"until": start.strftime("%Y-%m-%d %H:%M"), "n": len(items),
+    rec = {"v": 2, "until": start.strftime("%Y-%m-%d %H:%M"), "n": len(items),
            "stocks": {}, "sectors": {}, "highlights": []}
     # LLM分批打分(全部条目按批, 每批只要标题; 无LLM则降级仅持仓相关)
     batches = [items[i:i + config.NEWS_LLM_BATCH]
                for i in range(0, len(items), config.NEWS_LLM_BATCH)]
     hl_pool = []                      # [(HH:MM, 要点)] 全量候选, 循环后统一重排
+    agg = {}                          # code -> {"sum": 分值合计, "n": 相关批数, "titles": [...]}
     for bi, bat in enumerate(batches):
         lines = [f"{it['showTime'][11:16]} {it['title']}" for it in bat]
         hold_txt = "、".join(f"{n}({c})" for c, n in sorted(names.items())) or "无"
@@ -331,10 +332,17 @@ def morning_brief(now, state, tplan, dry=False):
                 continue
             sc = s if isinstance(s, int) else int(s.get("score", 0) or 0)  # 容错
             tl = [] if isinstance(s, int) else (s.get("titles") or [])
-            old = rec["stocks"].setdefault(c, {"score": 0, "hits": 0, "titles": []})
-            old["score"] = max(-2, min(2, old["score"] + sc))
-            old["hits"] += 1
-            old["titles"] = (old["titles"] + tl)[:5]
+            nm = names.get(c) or ""
+            # 2026-12-18 修正: 只认标题确实提及该股全称的条目(LLM常把大盘新闻套给
+            # 全部持仓并逐批累加, 导致所有票饱和 +2); 聚合改为"相关批次均值",
+            # hits 改记去重后的相关标题条数(原来记的是LLM批次数, 毫无意义)
+            rel_tl = [str(t).strip() for t in tl if nm and nm in str(t)]
+            if not rel_tl:
+                continue
+            a = agg.setdefault(c, {"sum": 0, "n": 0, "titles": []})
+            a["sum"] += max(-2, min(2, sc))
+            a["n"] += 1
+            a["titles"] = (a["titles"] + rel_tl)[:8]
         for sn, s in (j.get("sectors") or {}).items():
             sname = str(sn).strip()[:8]
             if not sname:
@@ -345,14 +353,22 @@ def morning_brief(now, state, tplan, dry=False):
             old["n"] += (1 if isinstance(s, int) else int(s.get("n", 1) or 1))
         hl_pool += [(bat[-1]["showTime"][11:16], str(x)[:40])
                     for x in (j.get("highlights") or [])]
+    for c, a in agg.items():
+        titles = list(dict.fromkeys(a["titles"]))[:5]
+        rec["stocks"][c] = {
+            "score": max(-2, min(2, int(round(a["sum"] / max(a["n"], 1))))),
+            "hits": len(titles), "titles": titles}
     # 跨批要点重排(2026-11-24 修复): 不再"先到先得截断8条", 全量候选按
     # 对A股影响重排, 隔夜美股时段大事(英伟达/纳指/美联储)不再被丢弃
     rec["highlights"] = _rank_highlights(hl_pool)
-    # 降级兜底: LLM没覆盖到的持仓相关条目按关键词补录
+    # 降级兜底: LLM没覆盖到的持仓相关条目按关键词补录(只认标题含该股简称的)
     for it in rel:
         c = next(iter(_codes_of_item(it) & holding), None)
         if c and c not in rec["stocks"]:
+            nm = names.get(c) or ""
             txt = it["title"]
+            if nm and nm not in txt and nm[:2] not in txt:
+                continue
             sc = -1 if any(k in txt for k in config.NEWS_KW_BAD) else (
                 1 if any(k in txt for k in config.NEWS_KW_GOOD) else 0)
             rec["stocks"][c] = {"score": sc, "hits": 1, "titles": [txt[:40]]}

@@ -39,9 +39,13 @@ _LOW_OPEN_TH = -0.015         # 低开判定: open <= 昨收 × 0.985
 
 
 def _load_last_close_atr(code):
-    """昨日收盘价 + ATR (从日K缓存取, 不请求接口)"""
+    """昨日收盘价 + ATR (从日K缓存取, 不请求接口; 剔除今日形成中bar)
+    2026-12-18 修正: 午盘(11:31)调用时缓存末根已是今日盘中bar, 原来会把盘中价当
+    "昨日收盘"且ATR混入当日半截bar; 现过滤掉今日bar再算, 窗口 60→80 保持足量"""
     try:
-        bars = quotes.fetch_kline_bars(code, klt=101, lmt=60)
+        bars = quotes.fetch_kline_bars(code, klt=101, lmt=80)
+        td = datetime.date.today().strftime("%Y-%m-%d")
+        bars = [b for b in bars if str(b.get("dt", ""))[:10] < td]
         if len(bars) < 21:
             return None, None
         ind = build_ind(bars)

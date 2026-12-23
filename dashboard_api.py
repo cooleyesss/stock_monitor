@@ -106,7 +106,8 @@ def _live_quotes(codes):
             d = q.get(c) or {}
             if d:
                 out[c] = {"price": d.get("price"), "pct": d.get("pct"),
-                          "vr": d.get("vr")}
+                          "vr": d.get("vr"), "name": d.get("name") or "",
+                          "ts": d.get("ts")}
         return out
     except Exception:
         return {}
@@ -745,6 +746,111 @@ def _tt_overview(st, dh, today_trades, unclosed, total_asset, cash):
     }
 
 
+# ================= ttrade 关注个股(2026-12-22) =================
+WATCH_PATH = os.path.join(config.TT_DATA_DIR, "watchlist.json")
+
+
+def _watch_load():
+    """关注个股 {code: name}(保持添加顺序); 兼容旧格式 [code, ...]"""
+    d = _read_json(WATCH_PATH, {}) or {}
+    if isinstance(d, list):
+        return {str(c).strip()[:6]: "" for c in d if str(c).strip()}
+    if isinstance(d, dict):
+        return {str(k).strip()[:6]: str(v or "")
+                for k, v in d.items() if str(k).strip()}
+    return {}
+
+
+def _watch_save(m):
+    try:
+        os.makedirs(os.path.dirname(WATCH_PATH), exist_ok=True)
+        tmp = WATCH_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(m, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, WATCH_PATH)
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_stock(query):
+    """代码或名称 -> (code, name); 失败 (None, 错误信息)
+    支持: 6位代码 / sh600519 / 中文简称 或拼音(东财suggest优先, 腾讯smartbox兜底)"""
+    import re as _re
+    s = str(query or "").strip()
+    if not s:
+        return None, "请输入股票代码或名称"
+    m = _re.match(r"^(?:sh|sz|bj)?(\d{6})$", s, _re.I)
+    if m:
+        code = m.group(1)
+        name = ""
+        try:
+            from common import quotes as _q
+            qt = (_q.fetch_quotes([code]) or {}).get(code) or {}
+            name = qt.get("name") or ""
+        except Exception:
+            pass
+        if not name:
+            return None, f"未找到股票: {s}"
+        return code, name
+    try:
+        import requests
+        r = requests.get("http://searchapi.eastmoney.com/api/suggest/get",
+                         params={"input": s, "type": 14,
+                                 "token": "D43BF722C8E33BDC906FB84D85E326E8",
+                                 "count": 10},
+                         timeout=8, headers={"User-Agent": "Mozilla/5.0"},
+                         proxies={"http": None, "https": None})
+        rows = ((r.json().get("QuotationCodeTable") or {}).get("Data") or [])
+        cands = [(str(d.get("Code") or ""), str(d.get("Name") or ""))
+                 for d in rows
+                 if d.get("MktNum") in ("0", "1")
+                 and _re.match(r"^\d{6}$", str(d.get("Code") or ""))]
+        for c, nm in cands:                    # 精确/包含优先
+            if nm == s or (s and (s in nm or nm in s)):
+                return c, nm
+        if cands:
+            return cands[0]
+    except Exception:
+        pass
+    try:                                       # 腾讯smartbox兜底: v_hint="sh~600519~贵州茅台~gzmt~GP-A"
+        import requests
+        r = requests.get("https://smartbox.gtimg.cn/s3/",
+                         params={"v": 2, "q": s, "t": "all"}, timeout=8,
+                         headers={"User-Agent": "Mozilla/5.0"})
+        mm = _re.search(r"(?:sh|sz|bj)~(\d{6})~([^~]+)~", r.text or "")
+        if mm:
+            try:
+                nm = json.loads('"' + mm.group(2) + '"')
+            except Exception:
+                nm = mm.group(2)
+            return mm.group(1), nm
+    except Exception:
+        pass
+    return None, f"未找到匹配股票: {s}"
+
+
+def watch_add(query):
+    code, name = _resolve_stock(query)
+    if not code:
+        return {"ok": False, "msg": name}
+    w = _watch_load()
+    w[code] = name or w.get(code) or ""
+    if not _watch_save(w):
+        return {"ok": False, "msg": "关注列表写入失败"}
+    return {"ok": True, "code": code, "name": w[code]}
+
+
+def watch_remove(code):
+    code = str(code or "").strip()[:6]
+    w = _watch_load()
+    if code in w:
+        w.pop(code, None)
+        if not _watch_save(w):
+            return {"ok": False, "msg": "关注列表写入失败"}
+    return {"ok": True}
+
+
 def ttrade():
     st = _state_ttrade()
     if not st:
@@ -761,8 +867,13 @@ def ttrade():
     today_trades = st.get("today_trades") or []
     baseline = st.get("baseline") or {}
 
-    codes = list(positions.keys())
+    watch_map = _watch_load()
+    wcodes = [c for c in watch_map if c not in positions]
+    codes = list(positions.keys()) + wcodes
     live = _live_quotes(codes) if codes else {}
+    # 最新数据获取时间(2026-12-22): 实时行情时间戳(epoch秒) -> 看板标题旁展示
+    _tsl = [v.get("ts") for v in live.values() if isinstance(v.get("ts"), (int, float))]
+    data_ts = int(max(_tsl)) if _tsl else None
     # 持仓股日K+操作点 (异步一次性拉完)
     stocks = _build_stocks(positions, live, last_prices)
 
@@ -811,6 +922,36 @@ def ttrade():
             "vr": lq.get("vr") if isinstance(lq.get("vr"), (int, float)) else None,
         }
         pos_rows.append(row)
+    # 关注个股(2026-12-22 用户需求): 与实时持仓同格式同指标; 无持股/成本/盈亏, 无 v3环境/T腿
+    watch_rows = []
+    if wcodes:
+        wpos = {c: {"name": watch_map.get(c) or (live.get(c) or {}).get("name") or c,
+                    "shares": 0, "cost": 0} for c in wcodes}
+        try:
+            stocks.update(_build_stocks(wpos, live, last_prices))
+        except Exception:
+            pass
+        for code in wcodes:
+            lq = live.get(code) or {}
+            sd = stocks.get(code) or {}
+            bars = sd.get("raw_daily") or []
+            name = watch_map.get(code) or lq.get("name") or code
+            px = lq.get("price") or (bars[-1].get("close") if bars else None)
+            prev_close = bars[-1].get("close") if bars else None
+            day_pct = lq.get("pct")
+            if day_pct is None and prev_close and px:
+                day_pct = (px / prev_close - 1) * 100
+            watch_rows.append({
+                "code": code, "name": name, "shares": None, "cost": None,
+                "last_price": _fmt(px) or 0, "market_value": None,
+                "floating_pnl": None, "pct": None,
+                "day_pct": round(day_pct, 2) if isinstance(day_pct, (int, float)) else None,
+                "prev_close": _fmt(prev_close),
+                "day_pnl": None, "env": {}, "leg": None,
+                "spike_peak": None, "idle": False,
+                "levels": sd.get("levels"), "labels": sd.get("labels"),
+                "vr": lq.get("vr") if isinstance(lq.get("vr"), (int, float)) else None,
+            })
     total_asset = cash + total_mv
     base_total = float(baseline.get("total_asset") or 0)
     today_dh = next((d for d in dh if d.get("date") == today), {})
@@ -836,6 +977,7 @@ def ttrade():
         "today_trades_count": len(today_trades),
         "cum_net": (dh[-1].get("cum_net") if dh else None),
         "positions": pos_rows,
+        "watch": watch_rows,
         "today_trades": [{"date": t.get("date"), "time": t.get("time"),
                           "code": t.get("code"), "name": t.get("name"),
                           "side": t.get("side"), "side_txt": t.get("side_txt"),
@@ -849,6 +991,7 @@ def ttrade():
                            "cum_net": d.get("cum_net"),
                            "account_pnl": d.get("account_pnl")} for d in dh[-30:]],
         "plan": plan,
+        "data_ts": data_ts,
         "stocks": stocks,
         # 账户概况(2026-12-11): 与 T 侧日报同口径, 供看板"账户概况·资金曲线"使用
         "overview": _tt_overview(st, dh, today_trades, unclosed, total_asset, cash),
@@ -916,7 +1059,12 @@ def quant():
     cand_pool = st.get("cand_pool") or {}
     day_plan = st.get("day_plan") or {}
     equity = st.get("equity") or []
-    today = (equity[-1].get("date") if equity else "") or ""
+    # 今日 = 权益/计划/流水中的最新日期(盘中引擎尚未写当日权益时也能看到当日计划与成交)
+    qh, qr = _read_csv(qacc.TRADES_CSV)
+    _dates = [(equity[-1].get("date") if equity else "") or ""]
+    _dates += [d for d in day_plan.keys() if d]
+    _dates += [r[0] for r in qr if r and r[0]]
+    today = max(_dates) if _dates else ""
     pool_cash = float(st.get("pool_cash") or 0)
     baseline_total = float(st.get("baseline_total") or 0)
     # 子账户现金合计: 与引擎/日报口径一致(engine.py: total=Σ(cash+sh*px)+pool_cash)
@@ -951,8 +1099,12 @@ def quant():
     # 候选观察池: 沿用日报按综合分排序的Top12口径, 只读状态文件
     pool_sorted = sorted(cand_pool.values(),
                          key=lambda e: -(e.get("score") if e.get("score") is not None else -1e9))
+    # 潜龙战法当日买点信号始终展示(即使分数未进Top12)
+    pool_show = list(pool_sorted[:12])
+    pool_show += [e for e in pool_sorted
+                  if e.get("ql_signal") and e not in pool_show][:6]
     candidate_rows = []
-    for e in pool_sorted[:12]:
+    for e in pool_show:
         code = str(e.get("code") or "")
         first_close = e.get("first_close")
         chg_in = (e.get("close") / first_close - 1) if first_close else None
@@ -985,10 +1137,9 @@ def quant():
         today_plan.append({"code": code, "name": name, "act": v.get("act"),
                            "status": v.get("status"), "price": v.get("price"),
                            "reason": v.get("reason"), "note": v.get("note"),
-                           "ts": v.get("ts")})
+                           "ts": v.get("ts"), "rec": v.get("rec")})
     today_plan.sort(key=lambda x: x.get("ts") or "")
     # 当日成交(从 quant_trades.csv 过滤今日)
-    qh, qr = _read_csv(qacc.TRADES_CSV)
     today_trades = []
     for r in qr:
         if r and r[0] == today:
@@ -998,6 +1149,48 @@ def quant():
                          or (cand_pool.get(code) or {}).get("name") or "")
             today_trades.append(d)
     today_trades.reverse()
+    # 今日计划/成交合并表(2026-12-17用户需求): 计划与成交合成一张表, 已成交计划
+    # 直接带上成交明细(股数/价/金额), 成交中无对应计划的补行; 不再重复列两条
+    _ACT_CN = {"SELL": "卖出", "BUY_TREND": "趋势买入", "BUY_SCALP": "超跌买入",
+               "BUY_ADD": "加仓", "BUY": "买入", "HOLD": "持有"}
+    _ST_CN = {"pending": "待执行", "filled": "已成交", "cancelled": "已取消"}
+    _SIDE_CN = {"BUY": "买入", "SELL": "卖出"}
+    flow, seen = [], set()
+    for p in today_plan:
+        rec = p.get("rec") or {}
+        if rec:
+            p["qty"] = rec.get("qty")
+            p["amount"] = rec.get("amount")
+            p["fee"] = rec.get("fee")
+            if rec.get("price") is not None:
+                p["price"] = rec.get("price")
+            if rec.get("reason"):
+                p["reason"] = rec.get("reason")
+            seen.add((str(p.get("code")), str(rec.get("date") or today),
+                      str(rec.get("side") or ""), str(rec.get("qty"))))
+        else:
+            p.setdefault("qty", None)
+            p.setdefault("amount", None)
+            p.setdefault("fee", None)
+        p["act_cn"] = _ACT_CN.get(p.get("act"), p.get("act") or "-")
+        p["status_cn"] = _ST_CN.get(p.get("status"), p.get("status") or "-")
+        flow.append(p)
+    for t in today_trades:
+        key = (str(t.get("code")), str(t.get("date")),
+               str(t.get("side") or ""), str(t.get("qty")))
+        if key in seen:
+            continue
+        flow.append({
+            "code": t.get("code"), "name": t.get("name") or "",
+            "act": t.get("side"), "act_cn": _SIDE_CN.get(t.get("side"), t.get("side") or "-"),
+            "status": "filled", "status_cn": "已成交",
+            "qty": t.get("qty"), "price": t.get("price"),
+            "amount": t.get("amount"), "fee": t.get("fee"),
+            "reason": t.get("reason") or "", "note": t.get("leg") or "",
+            "ts": None,
+        })
+    # 历史清仓记录: 由成交流水还原每轮建仓→清仓(按清仓日倒序)
+    closed_history = qacc.closed_rounds()
     return {
         "init_date": st.get("init_date"), "today": today,
         "baseline_total": _fmt(baseline_total),
@@ -1008,6 +1201,8 @@ def quant():
         "candidate_pool": candidate_rows, "candidate_pool_count": len(cand_pool),
         "today_plan": today_plan,
         "today_trades": today_trades,
+        "today_flow": flow,
+        "closed_history": closed_history,
         "equity": [{"date": e.get("date"), "total": e.get("total")} for e in equity[-30:]],
         # 总览 + 日后操作计划(2026-12-11): 对齐 dashboard_quant 口径
         "overview": {

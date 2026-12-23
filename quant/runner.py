@@ -85,15 +85,34 @@ def _last_close(code, today):
 
 
 def _quotes_px(codes):
-    """实时价(fetch_quotes f2); 失败返回空dict(本轮跳过, 下轮重试)"""
+    """实时价(优先QMT tick); 仅接受当日且ts距今<=QUOTE_MAX_AGE_SEC的有效行情,
+    失败/过期返回空dict(本轮跳过, 下轮重试), 绝不用旧快照冒充现价"""
     if not codes:
         return {}
     try:
-        qs = quotes.fetch_quotes(codes)
-        return {c: (q or {}).get("price") or 0.0 for c, q in (qs or {}).items()}
+        qs = quotes.fetch_quotes(codes) or {}
     except Exception as e:
         print("[runner] 实时行情获取失败:", e)
         return {}
+    now = datetime.datetime.now()
+    now_ts = now.timestamp()
+    max_age = getattr(config, "QUOTE_MAX_AGE_SEC", 120)
+    out = {}
+    for c, q in qs.items():
+        if not isinstance(q, dict):
+            continue
+        px = q.get("price") or 0.0
+        ts = q.get("ts")
+        if px <= 0 or not isinstance(ts, (int, float)) or ts <= 0:
+            continue
+        try:
+            qt = datetime.datetime.fromtimestamp(ts)
+        except (OverflowError, OSError, ValueError):
+            continue
+        if qt.date() != now.date() or abs(now_ts - ts) > max_age:
+            continue
+        out[c] = px
+    return out
 
 
 def _vwap(code, today, dry=False):
@@ -355,7 +374,8 @@ def _revalue(state, items, today, now, dry):
 
 def _force(state, items, today, now, dry):
     """尾盘兜底: SELL全部现价强制卖出(纪律优先); BUY需need为None或现价>=need,
-    否则取消(确认位破位不追); 无行情保留pending交引擎15:15开盘价兜底"""
+    否则取消(确认位破位不追); 无有效行情(过期/缺失): BUY直接取消信号,
+    SELL保留pending交引擎15:15兜底(2026-12-22用户定)"""
     pend = [it for it in items
             if _dp_status(state, today, it["code"]) == "pending"]
     if not pend:
@@ -378,7 +398,9 @@ def _force(state, items, today, now, dry):
                     _cancel(state, it, today, dry,
                             f"兜底现价{px:.2f}跌破确认位{it['need']:.2f}")
             else:
-                print(f"[runner] 兜底无行情 {it['name']}, 保留信号交引擎兜底")
+                print(f"[runner] 兜底无行情 {it['name']}, 取消买入(不以旧价/开盘价成交)")
+                _cancel(state, it, today, dry,
+                        "14:55无有效行情, 取消买入(不以旧价/开盘价成交)")
 
 
 # ---------------- ⑤ 盘中实时破位监控(2026-12-15用户规则) ----------------

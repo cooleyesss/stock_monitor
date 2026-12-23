@@ -40,13 +40,60 @@ def _quotes_local(codes):
     return {c: snap[c] for c in codes if isinstance(snap.get(c), dict)}
 
 
+def _fetch_quotes_qmt(codes):
+    """国金QMT实时行情(首选源, 2026-12-22): 未连接/失败返回{}让上层静默降级
+    返回与东财一致的 {code: {name,price,pct,vr,ts,high,low}}; ts=QMT tick时间(epoch秒)"""
+    try:
+        from common import qmt_bridge
+        if not qmt_bridge.is_connected():
+            return {}
+        raw = qmt_bridge.quotes_ex(codes)
+    except Exception:
+        return {}
+    out = {}
+    for code, q in (raw or {}).items():
+        price = q.get("price") or 0
+        if price <= 0:
+            continue
+        vol_lots = q.get("vol") or 0
+        out[code] = {"name": q.get("name") or "", "price": price,
+                     "pct": q.get("pct") if q.get("pct") is not None else 0,
+                     "vr": _calc_vr_from_vol(code, vol_lots * 100) if vol_lots > 0 else None,
+                     "ts": q.get("ts") or 0,
+                     "high": q.get("high"), "low": q.get("low")}
+    return out
+
+
+def _filter_fresh_quotes(qmap, max_age=None, now=None):
+    """行情时效校验: 仅保留当日且 ts 距今<=max_age 秒的条目(防旧快照冒充现价)"""
+    max_age = config.QUOTE_MAX_AGE_SEC if max_age is None else max_age
+    now = now or datetime.datetime.now()
+    now_ts = now.timestamp()
+    out = {}
+    for c, q in (qmap or {}).items():
+        if not isinstance(q, dict):
+            continue
+        ts = q.get("ts")
+        if not isinstance(ts, (int, float)) or ts <= 0:
+            continue
+        try:
+            qt = datetime.datetime.fromtimestamp(ts)
+        except (OverflowError, OSError, ValueError):
+            continue
+        if qt.date() != now.date() or abs(now_ts - ts) > max_age:
+            continue
+        out[c] = q
+    return out
+
+
 def fetch_quotes(codes):
     """批量拉取实时行情(价格/涨跌幅/量比/行情时间戳)
     返回 {code: {name,price,pct,vr,ts}}
-    取数顺序: 本地快照优先 -> 东财push2 -> 新浪; 接口只补缺失/过期数据
+    取数顺序: 本地快照优先 -> QMT tick(首选) -> 东财push2 -> 新浪; 接口只补缺失/过期数据
     - 盘中: 快照在 LIVE_TTL 内且全覆盖则直接用, 过期才全量刷新价格
     - 非盘中: 当日快照命中即返回, 只补缺失代码, 不再重复回源
-    - 历史日: 不适用(本函数只取实时), 由各业务按日缓存自行处理"""
+    - 历史日: 不适用(本函数只取实时), 由各业务按日缓存自行处理
+    - 全链失败: 本地快照兜底也必须通过 QUOTE_MAX_AGE_SEC 时效校验, 过期视为无行情"""
     _check_em_recover_flag()      # 外部自检发现东财恢复时, 立即重置熔断切回东财
     if not codes:
         return {}
@@ -72,11 +119,21 @@ def fetch_quotes(codes):
         out.update(remote)
         return out
 
+    # ===== 国金QMT tick(首选, 2026-12-22) =====
+    qmt_got = {}
+    if config.QMT_QUOTE_PRIORITY:
+        qmt_got = _fetch_quotes_qmt(fetch_codes)
+        if qmt_got:
+            _mark_success()
+            if len(qmt_got) >= len(fetch_codes):
+                return _finish(qmt_got)
+            fetch_codes = [c for c in fetch_codes if c not in qmt_got]
+
     # ===== 东财 push2 =====
     if time.time() >= _QUOTE_STATE[1]:
         params = {
             "secids": ",".join(secid(c) for c in fetch_codes),
-            "fields": "f2,f3,f10,f12,f14,f124",
+            "fields": "f2,f3,f10,f12,f14,f124,f15,f16",
             "fltt": 2,
         }
         last_err = None
@@ -100,11 +157,14 @@ def fetch_quotes(codes):
                         "pct": d.get("f3") if isinstance(d.get("f3"), (int, float)) else 0,
                         "vr": float(vr) if isinstance(vr, (int, float)) else None,
                         "ts": d.get("f124"),
+                        # 2026-12-22: 补当日最高/最低(急拉高抛 spike_sell 依赖)
+                        "high": float(d["f15"]) if isinstance(d.get("f15"), (int, float)) else None,
+                        "low": float(d["f16"]) if isinstance(d.get("f16"), (int, float)) else None,
                     }
                 if quotes:
                     _QUOTE_STATE[0] = 0
                     _mark_success()
-                    return _finish(quotes)
+                    return _finish({**qmt_got, **quotes} if qmt_got else quotes)
             except Exception as e:
                 last_err = e
                 time.sleep(1)
@@ -119,13 +179,20 @@ def fetch_quotes(codes):
         qs = _fetch_quotes_sina(fetch_codes)
         if qs:
             _mark_success()
-            return _finish(qs)
+            return _finish({**qmt_got, **qs} if qmt_got else qs)
     except Exception as e:
         last_err = RuntimeError(f"新浪实时行情也失败: {e}")
-    # 全链失败: 先查3分钟硬窗; 本地有快照则本地兜底, 不中断调用方
+    # 全链失败: 先查3分钟硬窗; QMT部分命中则直接返回有效部分; 本地快照兜底须过时效校验
     _check_global_failure_window()
-    if local:
-        return local
+    if qmt_got:
+        try:
+            market_store.merge("quotes", qmt_got)
+        except Exception:
+            pass
+        return qmt_got
+    fresh_local = _filter_fresh_quotes(local)
+    if fresh_local:
+        return fresh_local
     raise last_err if 'last_err' in dir() and last_err else RuntimeError("所有行情节点均失败")
 
 
@@ -195,7 +262,10 @@ def _fetch_quotes_sina(codes):
                 today_vol = int(f[8]) if len(f) > 8 and (f[8] or "").isdigit() else 0
                 out[code] = {"name": f[0], "price": price,
                              "pct": round((price / prev - 1) * 100, 2),
-                             "vr": _calc_vr_from_vol(code, today_vol), "ts": ts}
+                             "vr": _calc_vr_from_vol(code, today_vol), "ts": ts,
+                             # 2026-12-22: 补当日最高/最低(新浪字段 high=f[4] low=f[5])
+                             "high": float(f[4]) if len(f) > 5 and f[4] else None,
+                             "low": float(f[5]) if len(f) > 5 and f[5] else None}
             except (IndexError, ValueError, KeyError):
                 continue
     if not out:

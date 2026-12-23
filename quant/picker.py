@@ -45,17 +45,20 @@ def _cooling(bars, last_sell_date, cooldown):
     return len(days) < cooldown
 
 
-def select(held=None, cool_dates=None, lookback=None, topk=None, deadline=None):
+def select(held=None, cool_dates=None, lookback=None, topk=None, deadline=None,
+           rep_date=None):
     """智能选股入口(唯一生产管线, 2026-11-24 固定):
     全市场行业板成分股 -> 硬过滤 + 趋势内回调门槛 -> 多因子z-score打分 -> TopK
     held: 当前持股(排除); cool_dates: {code: 上次卖出日}(冷却期排除, 特别好机会可豁免)
-    lookback: 仅为调用兼容保留, 当前管线固定用120日跳段动量"""
+    lookback: 仅为调用兼容保留, 当前管线固定用120日跳段动量
+    rep_date: 报告日(2026-12-22): 给出时只接受末根日K日期==rep_date的标的,
+              数据滞后的K线(源故障/缓存未刷新)计入 skip['数据滞后'] 不参与打分"""
     held = set(held or ())
     cool_dates = cool_dates or {}
     topk = topk or config.PICK_TOPK
     if deadline is None:
         deadline = time.time() + config.PICK_V3_TIMEOUT
-    return _select_v3(held, cool_dates, topk, deadline)
+    return _select_v3(held, cool_dates, topk, deadline, rep_date=rep_date)
 
 
 def _limit_pct(code):
@@ -197,11 +200,12 @@ def _v3_reason(p, rank, n):
     return why
 
 
-def _select_v3(held, cool_dates, topk, deadline):
+def _select_v3(held, cool_dates, topk, deadline, rep_date=None):
     """v3多因子选股主流程: 全市场行业板 -> 硬过滤 + 门槛 -> z-score打分 -> TopK
     返回结构与旧模式兼容(passing/picks/skip), 增v3/board_n字段"""
     skip = {config.PICK_EXCLUDE_NAME: 0, "ST": 0, "日K不足": 0, "低价": 0,
-            "流动性不足": 0, "行情失败": 0, "门槛未达": 0, "冷却中": 0}
+            "流动性不足": 0, "行情失败": 0, "门槛未达": 0, "冷却中": 0,
+            "数据滞后": 0}
     res = {"v3": True, "boards": [], "board_n": 0, "cand_n": 0, "passing": [],
            "picks": [], "skip": skip, "lookback": config.PICK_V3_MOM_SPAN}
     boards = None
@@ -215,6 +219,15 @@ def _select_v3(held, cool_dates, topk, deadline):
     boards, cands = u["boards"], u["cands"]
     res["board_n"] = len(boards)
     res["cand_n"] = len(cands)
+    # 当日扫描宇宙(2026-12-21): 附带code/name/板块信息, 供潜龙战法复用当日已拉取缓存,
+    # 不改变选股逻辑/门槛/打分
+    res["universe"] = [{"code": c["code"], "name": c.get("name") or c["code"],
+                        "board_bk": c.get("board_bk", ""),
+                        "board_name": c.get("board_name", ""),
+                        "board_kind": c.get("board_kind", "industry"),
+                        "board_kind_cn": c.get("board_kind_cn", "行业"),
+                        "board_disp": c.get("board_disp", ""),
+                        "board_mom": c.get("board_mom", 0.0)} for c in cands]
 
     v5s = config.PICK_V5_EN and config.PICK_V5_SCORE_EN   # v5打分(brank)开关
     bm_acc = {}                             # v5: 板块->mom20列表(硬过滤后全口径, 同bt)
@@ -229,6 +242,10 @@ def _select_v3(held, cool_dates, topk, deadline):
                 + config.PICK_V3_MOM_SKIP + 20)
         except Exception:
             skip["行情失败"] += 1
+            continue
+        # 2026-12-22: 数据日期守卫 —— K线末根日期非报告日(源故障返回旧数据)则不参与选股/入池
+        if rep_date and (not bars or str(bars[-1].get("dt") or "")[:10] != rep_date):
+            skip["数据滞后"] += 1
             continue
         why = _pass_hard(bars, c["name"])
         if why:
