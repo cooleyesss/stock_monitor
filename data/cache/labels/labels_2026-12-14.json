@@ -1,0 +1,146 @@
+{
+ "date": "2026-12-14",
+ "generated": "2026-12-15 08:33:51",
+ "stocks": {
+  "000158": {
+   "name": "常山北明",
+   "label": null,
+   "src": "刷新",
+   "close": 25.18,
+   "pct": 5.71,
+   "vr5": 1.13,
+   "v5_v20": 1.95,
+   "new_high": false
+  },
+  "002261": {
+   "name": "拓维信息",
+   "label": null,
+   "src": "刷新",
+   "close": 27.8,
+   "pct": -3.51,
+   "vr5": 0.83,
+   "v5_v20": 1.7,
+   "new_high": false
+  },
+  "002242": {
+   "name": "九阳股份",
+   "label": null,
+   "src": "刷新",
+   "close": 38.35,
+   "pct": 1.81,
+   "vr5": 1.0,
+   "v5_v20": 0.86,
+   "new_high": false
+  },
+  "002009": {
+   "name": "天奇股份",
+   "label": "量能萎缩",
+   "src": "刷新",
+   "close": 15.58,
+   "pct": 1.96,
+   "vr5": 1.16,
+   "v5_v20": 0.59,
+   "new_high": false
+  },
+  "600557": {
+   "name": "康缘药业",
+   "label": null,
+   "src": "刷新",
+   "close": 11.69,
+   "pct": 1.83,
+   "vr5": 1.49,
+   "v5_v20": 0.99,
+   "new_high": false
+  },
+  "600480": {
+   "name": "凌云股份",
+   "label": null,
+   "src": "刷新",
+   "close": 7.58,
+   "pct": 1.88,
+   "vr5": 0.7,
+   "v5_v20": 1.09,
+   "new_high": false
+  },
+  "300455": {
+   "name": "航天智装",
+   "label": null,
+   "src": "刷新",
+   "close": 14.21,
+   "pct": -0.77,
+   "vr5": 0.93,
+   "v5_v20": 1.16,
+   "new_high": false
+  },
+  "600879": {
+   "name": "航天电子",
+   "label": null,
+   "src": "刷新",
+   "close": 11.63,
+   "pct": -0.85,
+   "vr5": 0.7,
+   "v5_v20": 1.24,
+   "new_high": false
+  },
+  "603169": {
+   "name": "兰石重装",
+   "label": null,
+   "src": "刷新",
+   "close": 6.29,
+   "pct": 9.97,
+   "vr5": 0.8,
+   "v5_v20": 2.71,
+   "new_high": false
+  },
+  "600887": {
+   "name": "伊利股份",
+   "label": null,
+   "src": "刷新",
+   "close": 34.72,
+   "pct": 0.06,
+   "vr5": 0.74,
+   "v5_v20": 1.0,
+   "new_high": false
+  },
+  "000333": {
+   "name": "美的集团",
+   "label": null,
+   "src": "刷新",
+   "close": 93.81,
+   "pct": 0.54,
+   "vr5": 0.83,
+   "v5_v20": 0.84,
+   "new_high": false
+  },
+  "601818": {
+   "name": "光大银行",
+   "label": null,
+   "src": "刷新",
+   "close": 3.25,
+   "pct": 2.85,
+   "vr5": 1.31,
+   "v5_v20": 1.28,
+   "new_high": false
+  },
+  "600015": {
+   "name": "华夏银行",
+   "label": null,
+   "src": "刷新",
+   "close": 6.8,
+   "pct": 0.59,
+   "vr5": 0.99,
+   "v5_v20": 1.05,
+   "new_high": false
+  },
+  "600919": {
+   "name": "江苏银行",
+   "label": null,
+   "src": "刷新",
+   "close": 13.52,
+   "pct": -1.31,
+   "vr5": 0.91,
+   "v5_v20": 0.86,
+   "new_high": false
+  }
+ }
+}

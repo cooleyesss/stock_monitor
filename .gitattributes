@@ -1,0 +1,2 @@
+# 历史K线回测缓存中的大 pickle 使用 Git LFS 管理(单文件超 100MB 受 GitHub 限制)
+data/cache/succ/*.pkl filter=lfs diff=lfs merge=lfs -text
