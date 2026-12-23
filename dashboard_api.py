@@ -1024,6 +1024,12 @@ def _quant_plans(held):
                 bars = None
         ep = None
         try:
+            # 盘中剔除今日未收盘bar(与runner/EOD同口径), 避免ATR/收盘未定导致出场线漂移
+            if bars:
+                _now = datetime.datetime.now()
+                if ((bars[-1].get("dt") or "")[:10] == _now.strftime("%Y-%m-%d")
+                        and _now.hour < 15):
+                    bars = bars[:-1]
             ep = adaptive.build_exit_plan(a, bars)
         except Exception:
             ep = None
@@ -1073,6 +1079,15 @@ def quant():
 
     held = {c: a for c, a in accounts.items() if int(a.get("sh") or 0) > 0}
     live = _live_quotes(list(held.keys())) if held else {}
+    # 实时持仓参考 ttrade 格式(2026-12-23 用户需求): 复用 _build_stocks 补
+    # 支撑/压力位、日级全量标签+盘中量价标签(与 ttrade 实时持仓同口径)
+    try:
+        _qpos_in = {c: {"name": a.get("name") or "", "shares": int(a.get("sh") or 0),
+                        "cost": float(a.get("cost") or 0)} for c, a in held.items()}
+        qstocks = _build_stocks(_qpos_in, live, {}) if _qpos_in else {}
+    except Exception:
+        qstocks = {}
+    _today_s = datetime.date.today().isoformat()
     pos_rows = []
     total_mv = 0.0
     for code, a in held.items():
@@ -1084,16 +1099,29 @@ def quant():
         total_mv += mv
         pnl = (px - cost) * sh if cost and px else None
         pctr = (px / cost - 1) if cost and px else None
+        sd = qstocks.get(code) or {}
+        # 昨收: 优先日K(逐日窗口)中今日之前的最后一根收盘, 缺失时用实时涨跌幅反推
+        prev_close = None
+        for b in reversed(sd.get("raw_daily") or []):
+            if (b.get("dt") or "")[:10] < _today_s:
+                prev_close = b.get("close")
+                break
+        if prev_close is None and px and isinstance(lq.get("pct"), (int, float)):
+            prev_close = px / (1 + lq["pct"] / 100.0)
+        day_pnl = round((px - prev_close) * sh, 2) if prev_close and px else None
         pos_rows.append({
             "code": code, "name": a.get("name") or "", "shares": sh,
             "cost": _fmt(cost), "last_price": _fmt(px) or 0,
             "market_value": _fmt(mv), "floating_pnl": _fmt(pnl), "pct": _pct(pctr),
             "day_pct": (round(lq["pct"], 2)
                         if isinstance(lq.get("pct"), (int, float)) else None),
+            "day_pnl": day_pnl, "prev_close": _fmt(prev_close),
             "hold_d": a.get("hold_d"), "last_date": a.get("last_date"),
             "entry_px": a.get("entry_px"), "hmax": a.get("hmax"),
             "pending": a.get("pending"),
-            "labels": _daily_labels(code),           # 日级全量标签(2026-12-15)
+            "levels": sd.get("levels"),
+            "vr": (lq.get("vr") if isinstance(lq.get("vr"), (int, float)) else None),
+            "labels": sd.get("labels") or _daily_labels(code),  # 含盘中量价(ttrade同口径)
         })
     total_asset = acc_cash + pool_cash + total_mv
     # 候选观察池: 沿用日报按综合分排序的Top12口径, 只读状态文件
@@ -1187,10 +1215,32 @@ def quant():
             "qty": t.get("qty"), "price": t.get("price"),
             "amount": t.get("amount"), "fee": t.get("fee"),
             "reason": t.get("reason") or "", "note": t.get("leg") or "",
-            "ts": None,
+            "ts": t.get("ts") or None,
         })
     # 历史清仓记录: 由成交流水还原每轮建仓→清仓(按清仓日倒序)
     closed_history = qacc.closed_rounds()
+    # 历史操作日志(2026-12-23用户需求): 逐笔成交明细(买入/卖出/加减仓), 时间精确到时分秒
+    _side_cn = {"BUY": "买入", "SELL": "卖出"}
+    trade_log = []
+    for r in qr:
+        if not r:
+            continue
+        d = {k: (r[i] if i < len(r) else "") for i, k in enumerate(qh)}
+        code = str(d.get("code") or "")
+        try:
+            qty = int(float(d.get("qty") or 0))
+        except (TypeError, ValueError):
+            qty = d.get("qty")
+        trade_log.append({
+            "date": d.get("date"), "ts": (d.get("ts") or "").strip(),
+            "code": code,
+            "name": d.get("name") or (accounts.get(code) or {}).get("name") or "",
+            "side": d.get("side"), "side_cn": _side_cn.get(d.get("side"), d.get("side") or "-"),
+            "qty": qty, "price": _num(d.get("price")),
+            "amount": _num(d.get("amount")), "fee": _num(d.get("fee")),
+            "reason": (d.get("reason") or "").strip(), "leg": d.get("leg") or "",
+        })
+    trade_log.sort(key=lambda x: (x["date"] or "", x["ts"] or ""), reverse=True)
     return {
         "init_date": st.get("init_date"), "today": today,
         "baseline_total": _fmt(baseline_total),
@@ -1203,6 +1253,7 @@ def quant():
         "today_trades": today_trades,
         "today_flow": flow,
         "closed_history": closed_history,
+        "trade_log": trade_log,
         "equity": [{"date": e.get("date"), "total": e.get("total")} for e in equity[-30:]],
         # 总览 + 日后操作计划(2026-12-11): 对齐 dashboard_quant 口径
         "overview": {

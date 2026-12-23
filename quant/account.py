@@ -4,6 +4,7 @@
 买入资金只来自本账户卖出回款; 自由现金(两账户可用)仅展示不参与买入
 持仓来源 = config_common.QT_HOLDINGS_CSV(由母表 mystock_test.csv 一键分发), 本子系统不读写母表"""
 import csv
+import datetime
 import json
 import os
 import config_quant as config
@@ -12,7 +13,7 @@ STATE_PATH = os.path.join(config.QT_DATA_DIR, "quant_state.json")
 TRADES_CSV = os.path.join(config.QT_DATA_DIR, "quant_trades.csv")
 TRADES_LOG = os.path.join(config.QT_DATA_DIR, "quant_trades.log")
 CSV_HEADERS = ["date", "code", "name", "side", "qty", "price", "amount",
-               "fee", "reason", "leg", "cash_after"]
+               "fee", "reason", "leg", "cash_after", "ts"]
 
 
 def _money(s):
@@ -110,10 +111,12 @@ def save_state(state, dry=False):
 
 
 def append_trade(rec, cash_after, dry=False, via="开盘"):
-    """成交流水CSV一行 + 可读日志一行; via=成交时点描述(开盘/窗口择机/尾盘兜底等)"""
+    """成交流水CSV一行 + 可读日志一行; via=成交时点描述(开盘/窗口择机/尾盘兜底等)
+    ts=成交时刻(HH:MM:SS, 历史操作记录精确到时分秒; 未传则取写入时刻)"""
     if dry or not rec:
         return
     new = not os.path.exists(TRADES_CSV)
+    ts = rec.get("ts") or datetime.datetime.now().strftime("%H:%M:%S")
     with open(TRADES_CSV, "a", encoding="utf-8-sig" if new else "utf-8",
               newline="") as f:
         w = csv.writer(f)
@@ -122,7 +125,7 @@ def append_trade(rec, cash_after, dry=False, via="开盘"):
         w.writerow([rec["date"], rec["code"], rec["name"], rec["side"],
                     rec["qty"], f"{rec['price']:.3f}", f"{rec['amount']:.2f}",
                     f"{rec['fee']:.2f}", rec["reason"], rec["leg"],
-                    f"{cash_after:.2f}"])
+                    f"{cash_after:.2f}", ts])
     side_cn = "买入" if rec["side"] == "BUY" else "卖出"
     append_log(f"{rec['date']} {via} {side_cn} {rec['name']}({rec['code']}) "
                f"{rec['qty']}股@{rec['price']:.3f} 金额{rec['amount']:.2f} "
@@ -141,8 +144,8 @@ def closed_rounds():
     """历史清仓记录: 从成交流水(quant_trades.csv)按时间顺序还原每只标的的
     建仓→清仓轮次(买入建仓、卖出后持股归零记一条), 返回按清仓日倒序的 list[dict].
     初始持仓(流水无买入记录)的清仓不计入(2026-12-17用户要求清除).
-    字段: date(清仓日)/open_date/hold_days/code/name/qty/buy_price/sell_price/
-          pnl/pnl_pct/reason/leg"""
+    字段: date(清仓日)/close_ts(清仓时刻HH:MM:SS)/open_date/open_ts(建仓时刻)/
+          hold_days/code/name/qty/buy_price/sell_price/pnl/pnl_pct/reason/leg"""
     if not os.path.exists(TRADES_CSV):
         return []
     with open(TRADES_CSV, encoding="utf-8-sig") as f:
@@ -163,10 +166,13 @@ def closed_rounds():
         rd = open_r.get(code)
         if side == "BUY":
             if not rd:
-                rd = {"open_date": r.get("date"), "qty": 0, "buy_qty": 0,
+                rd = {"open_date": r.get("date"), "open_ts": r.get("ts") or "",
+                      "qty": 0, "buy_qty": 0,
                       "buy_amt": 0.0, "buy_fee": 0.0, "sell_qty": 0,
                       "sell_amt": 0.0, "sell_fee": 0.0, "name": "", "leg": ""}
                 open_r[code] = rd
+            elif not rd["open_ts"]:
+                rd["open_ts"] = r.get("ts") or ""
             rd["qty"] += qty
             rd["buy_qty"] += qty
             rd["buy_amt"] += amt
@@ -184,7 +190,8 @@ def closed_rounds():
                 continue   # 部分卖出, 轮次未结束
             open_r.pop(code, None)
             buy_cost = rd["buy_amt"] + rd["buy_fee"]
-            d = {"date": r.get("date"), "open_date": rd["open_date"],
+            d = {"date": r.get("date"), "close_ts": r.get("ts") or "",
+                 "open_date": rd["open_date"], "open_ts": rd["open_ts"],
                  "code": code, "name": rd["name"], "qty": rd["sell_qty"],
                  "buy_price": round(rd["buy_amt"] / rd["buy_qty"], 3),
                  "sell_price": round(rd["sell_amt"] / rd["sell_qty"], 3),

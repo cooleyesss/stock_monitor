@@ -265,6 +265,7 @@ def _fill(state, it, px, today, dry, via, note):
         print(f"[runner] {via} 放弃 {it['name']}({it['code']}) {it['act']}: "
               f"数量或资金不足一手")
         return None
+    rec["ts"] = datetime.datetime.now().strftime("%H:%M:%S")   # 成交时刻(历史操作记录用)
     old_sh = acct["sh"] - rec["qty"] if rec["side"] == "BUY" else 0
     if rec["side"] == "BUY" and acct["sh"] > 0:
         acct["cost"] = round((acct.get("cost", 0.0) * old_sh + rec["amount"]
@@ -289,6 +290,23 @@ def _cancel(state, it, today, dry, note):
     account.append_log(f"{today} 取消 {it['name']}({it['code']}) {it['act']}: {note}",
                        dry=dry)
     print(f"[runner] 取消 {it['name']}({it['code']}) {it['act']}: {note}")
+
+
+def _buy_chand_block(state, it, today, px, dry, where):
+    """买入执行前吊灯线复核(2026-12-23方案A): 现价<=吊灯线 -> 取消买入, 返回True=已取消
+    吊灯线取上一完整交易日(与盘中破位监控/exit_chandelier同源); 取不到线时放行(保持原行为)"""
+    if not getattr(config, "ENTRY_CHAND_GUARD", False):
+        return False
+    code = it["code"]
+    acct = state["accounts"].get(code) or {}
+    ch = _chand_cached(acct, code, today)
+    if ch is None:
+        return False
+    if px <= ch:
+        _cancel(state, it, today, dry,
+                f"{where}现价{px:.2f}已跌破吊灯线{ch:.2f}, 取消买入")
+        return True
+    return False
 
 
 def _tick(state, items, today, now, dry, tag):
@@ -318,6 +336,8 @@ def _tick(state, items, today, now, dry, tag):
         elif act.startswith("BUY"):
             if vwap and px <= vwap and (it.get("need") is None
                                         or px >= it["need"]):
+                if _buy_chand_block(state, it, today, px, dry, tag):
+                    continue
                 _fill(state, it, px, today, dry, via=f"{tag}择机",
                       note=f"回踩分时VWAP{vwap:.2f}买入"
                            + (f"(守确认位{it['need']:.2f})"
@@ -392,8 +412,9 @@ def _force(state, items, today, now, dry):
         elif it["act"].startswith("BUY"):
             if px > 0:
                 if it.get("need") is None or px >= it["need"]:
-                    _fill(state, it, px, today, dry, via="尾盘兜底",
-                          note="14:55现价兜底买入")
+                    if not _buy_chand_block(state, it, today, px, dry, "14:55"):
+                        _fill(state, it, px, today, dry, via="尾盘兜底",
+                              note="14:55现价兜底买入")
                 else:
                     _cancel(state, it, today, dry,
                             f"兜底现价{px:.2f}跌破确认位{it['need']:.2f}")

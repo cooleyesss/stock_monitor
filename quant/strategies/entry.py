@@ -83,11 +83,26 @@ def _advance(state, acct, code, bars, fills, dry, mkt_cl=None):
                                f"{p['act']}信号取消(死规则)", dry=dry)
             p = None
             acct["pending"] = None
+        if p and p["act"].startswith("BUY") and getattr(config, "ENTRY_CHAND_GUARD", False):
+            # 2026-12-23方案A: 开盘买入前复核吊灯线(上一完整交易日), 开盘价<=线则取消买入
+            _ch = None
+            try:
+                from quant.strategies import intraday_watch as _iw
+                _ch = _iw.chand_line(bars[:i], dates[i])
+            except Exception:
+                _ch = None
+            if _ch is not None and bars[i]["open"] <= _ch:
+                account.append_log(
+                    f"{dates[i]} 开盘 取消 {acct['name']}({code}) {p['act']}信号: "
+                    f"开盘{bars[i]['open']:.2f}已跌破吊灯线{_ch:.2f}, 不买入", dry=dry)
+                acct["pending"] = None
+                p = None
         if p:
             rec = adaptive.apply_fill(acct, code, acct["name"], dates[i],
                                       bars[i]["open"], p,
                                       check_open=not p.get("o_checked"))
             if rec:
+                rec["ts"] = "09:30:00"      # 开盘价成交(历史操作记录用)
                 old_sh = acct["sh"] - rec["qty"] if rec["side"] == "BUY" else 0
                 if rec["side"] == "BUY" and acct["sh"] > 0:
                     acct["cost"] = round((acct["cost"] * old_sh + rec["amount"]

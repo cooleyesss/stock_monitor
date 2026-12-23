@@ -221,11 +221,15 @@ def run_portfolio(codes, cal, O, C, H, L, K, cand, params, ind, mkt_ok, scores=N
     pos = {}          # code -> {i, sh, cost, hmax, hold_d}
     equity = []
     trades, hits = 0, 0
+    closed_pnls = []
     hold_sum, hold_n = 0, 0
     stuck_days, pos_days = 0, 0
     ts_d, ts_g = params.get("ts_d"), params.get("ts_g", 0.05)
     ck = params.get("chand_k", CHAND_K)
-    for t in range(60, T - 1):
+    start_t = 60
+    if params.get("days"):
+        start_t = max(60, T - 1 - int(params["days"]))
+    for t in range(start_t, T - 1):
         # ---- 方案B: 预判"最佳新候选"与"最该让位的横盘持仓"(满仓且有机会时) ----
         repl_c, newi = None, None
         if params.get("replace") and mkt_ok[t] and cand[t] and scores is not None:
@@ -264,7 +268,15 @@ def run_portfolio(codes, cal, O, C, H, L, K, cand, params, ind, mkt_ok, scores=N
             at = K["atr"][i, t]
             if not np.isnan(at) and px < hh - ck * at:
                 why = "吊灯止损"
-            if not why:
+            if not why and params.get("prod"):
+                # 生产口径: 阶梯止盈按最高浮盈取档, 线=成本×倍数, 收盘<=线触发(与quant同源)
+                pfh_ = p["hmax"] / ent - 1
+                for th_, mult_ in ((0.30, 1.15), (0.15, 1.10), (0.06, 1.06)):
+                    if pfh_ >= th_:
+                        if px <= ent * mult_:
+                            why = "阶梯止盈(成本锁利)"
+                        break
+            if not why and not params.get("prod"):
                 for th, bw in TRAIL_TIERS:
                     if pf >= th:
                         if TRAIL_COST:
@@ -290,7 +302,9 @@ def run_portfolio(codes, cal, O, C, H, L, K, cand, params, ind, mkt_ok, scores=N
                 o = float(O[i, t + 1])
                 if not np.isnan(o):
                     amt = p["sh"] * o
-                    cash += amt * (1 - FEE_SELL)
+                    proceeds = amt * (1 - FEE_SELL)
+                    cash += proceeds
+                    closed_pnls.append(proceeds - p["sh"] * p["cost"])
                     trades += 1
                     hold_sum += p["hold_d"]
                     hold_n += 1
@@ -311,6 +325,13 @@ def run_portfolio(codes, cal, O, C, H, L, K, cand, params, ind, mkt_ok, scores=N
             o = float(O[i, t + 1])
             if np.isnan(o) or o <= 0:
                 continue
+            if params.get("entry_guard"):
+                # 2026-12-23 方案A: 买入执行前复核吊灯线(与出场同源), 成交价<=线则取消买入
+                w0_ = max(0, t - CHAND_N + 1)
+                hh_ = np.nanmax(C[i, w0_:t + 1])
+                at_ = K["atr"][i, t]
+                if not np.isnan(at_) and o <= hh_ - ck * at_:
+                    continue
             room = MAX_HOLD - len(pos)
             budget = cash / room if room else 0
             sh = int(budget / o / 100) * 100
@@ -338,10 +359,14 @@ def run_portfolio(codes, cal, O, C, H, L, K, cand, params, ind, mkt_ok, scores=N
     days = len(eq)
     total = float(eq[-1] / CAPITAL - 1) if days else 0.0
     ann = (1 + total) ** (243 / days) - 1 if days else 0.0
+    wins = [x for x in closed_pnls if x > 0]
+    losses = [x for x in closed_pnls if x <= 0]
     return dict(total=total, ann=ann, mdd=mdd, trades=trades, hits=hits,
                 days=days, avg_hold=hold_sum / hold_n if hold_n else 0.0,
                 stuck=stuck_days / pos_days if pos_days else 0.0,
-                pos_days=pos_days)
+                pos_days=pos_days, n_closed=len(closed_pnls),
+                win_rate=len(wins) / len(closed_pnls) if closed_pnls else 0.0,
+                pf=(sum(wins) / abs(sum(losses))) if losses and sum(losses) else None)
 
 
 def main():
