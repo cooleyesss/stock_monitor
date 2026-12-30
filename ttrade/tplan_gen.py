@@ -226,16 +226,19 @@ def _ml_news_note(code, now):
     return parts
 
 
-def generate_daily_plan(now=None, dry=False):
+def generate_daily_plan(now=None, dry=False, intraday=False):
     """9:26 入口: 四因子重算并覆盖写内部 t_plan.csv; 返回说明汇总list
-    时点=9:26:00(集合竞价9:25撮合完, 行情快照~9:25:30稳定, 9:26数据最完整)"""
+    时点=9:26:00(集合竞价9:25撮合完, 行情快照~9:25:30稳定, 9:26数据最完整)
+    intraday=True(2026-12-25): 盘中定时重算, 锚改用当前实时价, 并跳过竞价gap闸
+    (盘中涨跌幅不等于竞价跳空, 用竞价闸会误判低吸置空)"""
+    import re as _re
     now = now or datetime.datetime.now()
     if now.weekday() >= 5:
         return []
     # 等待竞价结果(9:25:00撮合完成, 9:26整取数最稳定):
     # 盘前 f2=0.0 会被误判"跳空极宽"导致低吸区被误置空
     ready = datetime.time(9, 26, 0)
-    if not dry and now.time() < ready and now.hour == 9:
+    if not dry and not intraday and now.time() < ready and now.hour == 9:
         wait = (datetime.datetime.combine(now.date(), ready) - now).total_seconds()
         print(f"[t_plan] 等待竞价结果 {wait:.0f}s ...")
         import time as _t
@@ -265,8 +268,9 @@ def generate_daily_plan(now=None, dry=False):
         code, name = row["code"], row.get("name") or row["code"]
         # 原说明剔除前次自动生成段(防每日累积膨胀), 只保留用户手工注释
         old_parts = [p for p in (row.get("说明") or "").split(" | ")
-                     if p.strip() and not p.strip().startswith(
-                         ("9:25自动生成(", "9:26自动生成(", "午盘调整("))]
+                     if p.strip() and not _re.match(
+                         r"^(\d{1,2}:\d{2})?(自动生成|盘中重算|午盘调整)\(",
+                         p.strip())]
         old_note = " | ".join(old_parts)
         notes = []
         try:
@@ -289,7 +293,8 @@ def generate_daily_plan(now=None, dry=False):
                 if getattr(config, "V3_LEVELS_EN", False) \
                 else _base_from_anchor(row, ind, i, anchor, atr, bool(q.get("price")))
             notes += _mkt_guard(row, mkt_pct)                            # 因子B
-            notes += _gap_guard(row, q, atr, last_close)                 # 因子C
+            if not intraday:
+                notes += _gap_guard(row, q, atr, last_close)             # 因子C(仅竞价)
             notes += _news_shift(row, code, atr)                         # 因子D
             notes += _ml_news_note(code, now)                            # 因子E(v3参考)
         except Exception as e:
@@ -297,7 +302,8 @@ def generate_daily_plan(now=None, dry=False):
             notes = [f"生成异常保留原价位: {e}"]
         if notes:
             generated += 1
-            row["说明"] = "9:26自动生成(" + "; ".join(notes) + ")" \
+            label = f"{now.strftime('%H:%M')}盘中重算" if intraday else "9:26自动生成"
+            row["说明"] = label + "(" + "; ".join(notes) + ")" \
                 + (" | " + old_note if old_note else "")
         all_notes.append((code, name, notes))
     if dry:

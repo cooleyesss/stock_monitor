@@ -597,6 +597,11 @@ def run_ps_stock(uni, code, capital, dyn=None):
     mkt_h = sma(idx_cl, dyn["mkt_half"]) if (dyn and idx_cl and dyn.get("mkt_half")) else None
     bk_e = sma(bk_cl, dyn["bk_ma"]) if (dyn and bk_cl and dyn.get("bk_ma")) else None
     bk_x = sma(bk_cl, dyn["bk_exit"]) if (dyn and bk_cl and dyn.get("bk_exit")) else None
+    # 2026-12-23 实验: 涨跌状态禁买(信号日集合, 由外部按无未来函数状态算出); 生产不传=空集不生效
+    _buy_blk = set((dyn or {}).get("buy_block") or ())
+
+    def _blk(jj):
+        return bars[jj]["dt"][:10] in _buy_blk
     for i in range(1, len(bars)):
         j = i - 1
         o = bars[i]["open"]
@@ -752,7 +757,7 @@ def run_ps_stock(uni, code, capital, dyn=None):
                                 "price": round(px_sell, 3), "reason": why})
                     sh, hold_d = 0, 0
                     add = 0.0            # v2.3: 清仓回收未加仓额度
-                elif config.SCALE_IN_EN and sh_tr and add > 0 and cl > ma5:
+                elif config.SCALE_IN_EN and sh_tr and add > 0 and cl > ma5 and not _blk(j):
                     # v2.3 分批建仓: 首笔后收盘站上MA5 -> 次日开盘加仓剩余额度
                     q = int(add / o // 100 * 100)
                     add = 0.0
@@ -767,7 +772,7 @@ def run_ps_stock(uni, code, capital, dyn=None):
                             ops.append({"date": bars[i]["dt"], "code": code,
                                         "name": nm, "side": "BUY", "qty": q,
                                         "price": round(o, 3), "reason": "分批加仓"})
-            elif up_ok:
+            elif up_ok and not _blk(j):
                 frac = config.SCALE_FRAC1 if config.SCALE_IN_EN else 1.0
                 # 市场层弱市折半仓(实验): 大盘收盘<SMA_N时不禁买, 趋势腿首笔减半
                 if dyn and dyn.get("mkt_half") and mkt_h and mkt_h[j] \
@@ -832,7 +837,7 @@ def run_ps_stock(uni, code, capital, dyn=None):
                                       and pc < bars[j - 1]["close"])
                             if mkt_ice and stk_ok and (o - bars[j]["low"]) >= 0.3 * atr:
                                 deep, why, sig = True, "冰点左侧", bars[j]["low"]
-                    if deep:
+                    if deep and not _blk(j):
                         q = int(cash * 0.5 / o // 100 * 100)
                         if q >= 100:
                             amt = round(q * o, 2)

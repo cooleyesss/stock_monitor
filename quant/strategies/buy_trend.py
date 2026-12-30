@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""v2趋势站上买入(空仓, 仅PICK_V3_EN=False的v2回退模式生效):
+"""v2趋势站上买入(空仓, 仅PICK_V6_EN=False的v2回退模式生效):
 收盘>MA20且MA5>MA10, 收盘>MA60, MA20上行, 10日动量>2%"""
 from core import adaptive
 from quant.strategies import REGISTRY

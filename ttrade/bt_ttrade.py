@@ -260,7 +260,12 @@ def fifo_pairs(trades):
     """当日FIFO配对(同实盘account.fifo_pairs语义, 止损腿不入配对)"""
     queues, pairs = {}, []
     for t in trades:
-        if t["side"] == "stop":
+        if t["side"] == "stop" or t.get("tag") == "新正T":
+            continue                    # 正T为隔日腿, 不与当日反T回补混配
+        if t.get("yday_buy") and t.get("tag", "").startswith("新隔日T"):
+            pnl = t["qty"] * (t["price"] - t["yday_buy"]) \
+                  - t["fee"] - t.get("yday_fee", 0.0)
+            pairs.append({"pnl": pnl, "tag": t["tag"], "dt": t["dt"]})
             continue
         fps = t["fee"] / t["qty"] if t["qty"] else 0
         leg = {"qty": t["qty"], "price": t["price"], "fps": fps,
@@ -391,12 +396,25 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
     rules = rules or {}
     if rules.get("flat_mode") == "off":
         flat = False
+    # 2026-12-23 实验钩子: 涨跌状态闸门(rules["state_gate"]=fn(code, day)->state, 无未来函数)
+    _sg = rules.get("state_gate")
+    _st = _sg(acct.code, bars[0]["dt"][:10]) if _sg else None
+    st_block_buy = bool(_st and _st in (rules.get("block_buy_states") or ()))
+    st_block_sell = bool(_st and _st in (rules.get("block_sell_states") or ()))
+    st_block_rebuy = bool(_st and _st in (rules.get("block_rebuy_states") or ()))
     strong = False
     if rules.get("strong_block") and hist and len(hist) >= 4:
         cl = [x["close"] for x in hist]           # 截至昨日收盘
         lim = 0.195 if acct.code[:2] in ("30", "68") else 0.095   # 涨停判定线
         strong = (cl[-1] / cl[-4] - 1 > 0.20
                   or (cl[-1] / cl[-2] - 1 >= lim and cl[-2] / cl[-3] - 1 >= lim))
+    # 2026-12-28 实验钩子: 超跌禁反T(rules["oversold_block"]=x, 近3日涨幅≤-x当日不开反T;
+    # hist=截至昨日日K, 无未来函数; rules["os_allow_spike"]=True 时急拉高抛腿豁免)
+    oversold = False
+    _ob = rules.get("oversold_block")
+    if _ob is not None and hist and len(hist) >= 4:
+        _oc = [x["close"] for x in hist]
+        oversold = _oc[-1] / _oc[-4] - 1 <= -float(_ob)
     stopped_up = False                            # 上行止损已触发: 当日不再开反T
     base_qty = acct.shares                        # 当日开盘持仓(底仓保护基数)
     base_keep = rules.get("base_keep", 0.0)
@@ -418,14 +436,36 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
     pm_shape = None                              # 午盘形态(None=数据不足/未触发)
     pm_block_pt = False                          # down形态: 下午禁正T
     pm_dev_need = None                           # v_recover形态: 正T门槛放宽值
+    # 2026-12-28 实验钩子: rules["bar_min"]=1 时bars为1分钟K; 信号窗口(VWAP乖离以外的
+    # 滞涨/企稳/收阳)按5分钟聚合计算(镜像生产ctx.bars5=agg_bars(1分钟,5)), 成交按1分钟
+    _bar1 = (rules or {}).get("bar_min") == 1
+    b5, lows5 = [], []
     for i, b in enumerate(bars):
         t = hhmm(b)
         px = b["close"]
+        _lf = (rules or {}).get("live_plan_fn")
+        if callable(_lf):
+            _np = _lf(px)
+            if _np:
+                plan = _np                 # 实时档位覆盖(当前价格基准)
+        if _bar1:
+            if i % 5 == 0:
+                b5.append({"dt": b["dt"], "open": b["open"], "high": b["high"],
+                           "low": b["low"], "close": px, "vol": b["vol"],
+                           "amount": b.get("amount", 0.0)})
+            else:
+                _g = b5[-1]
+                _g.update(high=max(_g["high"], b["high"]), low=min(_g["low"], b["low"]),
+                          close=px, vol=_g["vol"] + b["vol"],
+                          amount=_g["amount"] + b.get("amount", 0.0))
+            lows5.append(b5[-1]["low"])
+        _oc = (b5[-1]["close"] > b5[-1]["open"]) if _bar1 else (b["close"] > b["open"])
         # ── 午盘重预测(2026-11-23): 11:30后首根bar, 按上午形态调hi1/正T门槛 ──
         if lunch_en and not lunched and t > "11:30":
             lunched = True
             from ttrade import lunch as _lunch
-            am = [x for x in bars[:i] if hhmm(x) <= "11:30"]
+            am = [x for x in (b5[:-1] if _bar1 else bars[:i])
+                  if hhmm(x) <= "11:30"]
             plan, pm_lot, pm_shape = lunch_shift(plan, atr, am,
                                                  lot_of(acct.shares))
             pm_block_pt = bool(pm_shape == "down"
@@ -473,20 +513,24 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
         near_limit = bool(rules.get("no_limit_sell") and yd_close
                           and px >= yd_close * (1 + (0.195 if acct.code[:2] in ("30", "68")
                                                      else 0.095) - 0.005))
-        if (not late and (not flat or spike or rules.get("flat_mode")) and n_sell < 2
+        if (not late and (not flat or spike or rules.get("flat_mode"))
+                and not (st_block_sell and not spike) and n_sell < 2
                 and acct.yd >= 100 and not strong and not stopped_up
+                and not (oversold and not (spike and rules.get("os_allow_spike")))
                 and not (near_limit and spike)
                 and not (chip_en and inside_block and inside)
                 and (not (ml and ml.get("block_sell")
                           and ml.get("pred") == 1) or spike)):
-            hot = (b["high"] >= plan["hi1"] or spike
-                   or (dev >= VWAP_DEV and b["close"] > b["open"]))
-            if not hot and chip_en and i >= 2 * stall_n - 1:
-                rec_bars = bars[i - stall_n + 1:i + 1]
-                pri_bars = bars[i - 2 * stall_n + 1:i - stall_n + 1]
+            hot = (((b["high"] >= plan["hi1"]) and not plan.get("_reanchor"))
+                   or spike
+                   or (dev >= VWAP_DEV and _oc))
+            _bs = b5 if _bar1 else bars
+            if not hot and chip_en and len(_bs) >= 2 * stall_n:
+                rec_bars = _bs[-stall_n:]
+                pri_bars = _bs[-2 * stall_n:-stall_n]
                 if (max(x["high"] for x in rec_bars)
                         < max(x["high"] for x in pri_bars)
-                        and b["close"] < b["open"]):
+                        and not _oc):
                     hot = bool(upper or dev >= stall_dev)
             if hot:
                 price = px if spike else max(plan["hi1"], px)  # 急拉按触发价卖(保守)
@@ -494,6 +538,11 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
                 sqty = (lot_base if pm_lot else
                         std_lot(lot_base * rules.get("lot_mult", 1.0)))
                 sqty = min(sqty, acct.yd)
+                # 2026-12-24 实验钩子: 按VWAP上乖离动态调整反T卖出量(默认关闭)
+                _rtfn = rules.get("rt_lot_fn")
+                if _rtfn:
+                    confirmed = spike or b["close"] < b["open"]
+                    sqty = min(_rtfn(dev, sqty, confirmed), acct.yd)
                 if spike and rules.get("spike_half") and n_spike_sold == 0 \
                         and sqty >= 200:
                     sqty = std_lot(sqty // 2)       # 分批: 首笔急拉只卖半量
@@ -521,7 +570,8 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
                         spike_peak = 0.0
         # ②网格回补(核心动作): 未回补卖出腿分3档接回
         #   ML闸门: 预测跌(0)且block_buy="all" -> 回补也暂停(腿交由收盘兜底闭合)
-        if not (ml and ml.get("pred") == 0 and ml.get("block_buy") == "all"):
+        if not (ml and ml.get("pred") == 0 and ml.get("block_buy") == "all") \
+                and not st_block_rebuy:
             for leg in sold:
                 if leg["qty"] <= 0:
                     continue
@@ -543,24 +593,32 @@ def run_new(acct, bars, plan, yd_close, ma20, chip_en=False, zone=None,
         #   午盘重预测(2026-11-23): 上午确认单边下跌 -> 下午禁正T(不接飞刀,
         #   v3的one_way_dn只看竞价gap); 探底回升 -> 门槛放宽至support_dev
         #   (回踩VWAP附近即买点, -2%深乖离在V型反转日下午难再出现)
-        lows.append(b["low"])
+        (lows5 if _bar1 else lows).append(b["low"])
         dev_need = support_dev if (chip_en and lower) else VWAP_DEV
         if pm_dev_need is not None:
             dev_need = min(dev_need, pm_dev_need)
         n_buy_max = 2 if (ml and ml.get("boost_buy")) else 1
-        if (not late and not flat and not one_way_dn and n_buy < n_buy_max
+        if (not late and not flat and not one_way_dn and not st_block_buy
+                and not rules.get("no_pt")          # 择机出场模式下未平仓不再开新腿
+                and n_buy < n_buy_max
                 and not pm_block_pt
                 and not (chip_en and inside_block and inside)
                 and not (ml and ml.get("pred") == 0 and ml.get("block_buy"))
                 and vwap and px / vwap - 1 <= -dev_need
-                and (len(lows) < 6 or min(lows[-3:]) >= min(lows[-6:-3]))
-                and b["close"] > b["open"]):
-            q = acct.buy(b["dt"], pm_lot or lot_of(acct.shares), px, "新正T")
+                and ((lambda _l: len(_l) < 6 or min(_l[-3:]) >= min(_l[-6:-3]))(lows5 if _bar1 else lows))
+                and _oc):
+            # 2026-12-24 实验钩子: 超跌深度动态加正T量(rules["pt_lot_fn"]=fn(dev, base_lot)->lot)
+            _lot = pm_lot or lot_of(acct.shares)
+            _ptfn = rules.get("pt_lot_fn")
+            if _ptfn:
+                _lot = _ptfn(px / vwap - 1, _lot)
+            q = acct.buy(b["dt"], _lot, px, "新正T")
             if q:
                 n_buy += 1
                 if t <= "11:30":
                     am_bq += q
-                bought.append({"price": px, "qty": q})
+                bought.append({"price": px, "qty": q,
+                               "fee": acct.trades[-1]["fee"]})
         # ④收盘兜底(反T闭合纪律): 14:45未回补卖出腿按现价买回
         if t >= "14:45":
             for leg in sold:
@@ -599,7 +657,8 @@ def load_data(codes, m5_lmt=2400):
 
 def run_backtest(codes, shares_map, cash0=57010.07, m5_lmt=2400,
                  chip_cfg=None, data=None, run_old_too=True, ml_cfg=None,
-                 lunch_en=False, spike_cfg=None, rules=None, levels_cfg=None):
+                 lunch_en=False, spike_cfg=None, rules=None, levels_cfg=None,
+                 pt_hold_cfg=None):
     """rules: 实验规则开关(见run_new; None=现行)
     chip_cfg: {pct, days, float_mult, stall_n, stall_dev, support_dev,
     edge, inside_block}; None=当前v3基线(不启用筹码/滞涨)
@@ -683,16 +742,57 @@ def run_backtest(codes, shares_map, cash0=57010.07, m5_lmt=2400,
                     stopped["OLD"].add(c)
             # ---- NEW ----
             if c not in stopped["NEW"]:
-                a2 = BtAcct(c, nm, sh, cash0)
-                pos = carry.pop(c, None)
-                if pos:                            # 昨日正T腿: 今日开盘出场
+                pos = carry.get(c) if pt_hold_cfg else carry.pop(c, None)
+                cash = cash0
+                if pos:                            # 昨买占用现金, 今晨持仓含隔日T腿
+                    cash -= pos["qty"] * pos["price"] + pos.get("fee", 0.0)
+                a2 = BtAcct(c, nm, sh + (pos["qty"] if pos else 0), cash)
+                if pos and not pt_hold_cfg:        # 昨日正T腿: 今日开盘独立闭合
                     o = bars[0]["open"]
                     tag = "新隔日T" + ("盈" if o > pos["price"] else "亏")
-                    a2.sell(bars[0]["dt"], pos["qty"], o, tag, t1=False)
+                    sold_q = a2.sell(bars[0]["dt"], pos["qty"], o, tag)
+                    if sold_q:
+                        a2.trades[-1].update(
+                            yday_buy=pos["price"],
+                            yday_fee=pos.get("fee", 0.0) * sold_q / pos["qty"])
+                elif pos:
+                    # 2026-12-24 实验: 正T择机出场(目标价止盈/止损/时间止损)
+                    # 同一根bar同时触及止损与止盈时按止损计(保守); 跳空按开盘价成交
+                    entry = pos["price"]
+                    tp_px = entry * (1 + pt_hold_cfg["tp"])
+                    sl_px = entry * (1 - pt_hold_cfg["sl"])
+                    exit_px = exit_dt = None
+                    for b in bars:
+                        if b["low"] <= sl_px:
+                            exit_px, exit_dt = min(sl_px, b["open"]), b["dt"]
+                            break
+                        if b["high"] >= tp_px:
+                            exit_px, exit_dt = max(tp_px, b["open"]), b["dt"]
+                            break
+                    held = pos.get("held", 0) + 1
+                    if exit_px is None and held >= pt_hold_cfg["max_hold"]:
+                        exit_px, exit_dt = bars[-1]["close"], bars[-1]["dt"]
+                    if exit_px is not None:
+                        tag = "新隔日T" + ("盈" if exit_px > entry else "亏")
+                        sold_q = a2.sell(exit_dt, pos["qty"], exit_px, tag)
+                        if sold_q:
+                            a2.trades[-1].update(
+                                yday_buy=entry,
+                                yday_fee=pos.get("fee", 0.0) * sold_q / pos["qty"])
+                        carry.pop(c, None)
+                    else:
+                        pos["held"] = held             # 继续持有, 当日不再开新正T
                 zone = None
                 if chip_cfg:
                     zone = daily_zone(c, d, chip_cfg["pct"], chip_cfg["days"],
                                       chip_cfg["float_mult"])
+                d_rules = dict(rules or {})
+                # 2026-12-28 实验钩子: rules["live_plan_fn"]=factory(base, zone) -> fn(px)->plan
+                # 模拟实盘"按现价实时重算档位"(runner.apply_live_levels); None=开盘定一次全天不变
+                if callable(d_rules.get("live_plan_fn")):
+                    d_rules["live_plan_fn"] = d_rules["live_plan_fn"](base, zone)
+                if pt_hold_cfg and pos:
+                    d_rules["no_pt"] = True
                 nb = run_new(a2, bars, plan, base["prev_close"], base["ma20"],
                               chip_en=bool(chip_cfg), zone=zone,
                               stall_n=chip_cfg["stall_n"] if chip_cfg else 2,
@@ -701,7 +801,7 @@ def run_backtest(codes, shares_map, cash0=57010.07, m5_lmt=2400,
                               edge=chip_cfg["edge"] if chip_cfg else 0.006,
                               inside_block=chip_cfg["inside_block"] if chip_cfg else False,
                               atr=base["atr"], lunch_en=lunch_en,
-                              spike_cfg=spike_d, rules=rules, hist=base["past"],
+                              spike_cfg=spike_d, rules=d_rules, hist=base["past"],
                               ml=({"pred": (ml_week_pred(c, d)
                                             if ml_cfg.get("mode") == "guide"
                                             else ml_pred(c, d)), **ml_cfg}

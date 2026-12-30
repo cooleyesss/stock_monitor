@@ -109,7 +109,7 @@ def env_of(state, code, plan, q, now):
     plan_sprd = plan.get("min_spread") or max(0.15, (atr or 0) * config.TP_SPRD_A)
     env = {
         "date": td, "gap": gap, "weak": weak,
-        "flat": abs(gap) < config.V3_GAP_FLAT,
+        "flat": abs(gap) < config.V3_GAP_FLAT and getattr(config, "V3_FLAT_SKIP_EN", True),
         "one_way_dn": gap <= config.V3_ONE_WAY_GAP or (weak and gap <= 0),
         "sprd": max(plan_sprd * config.V3_GRID_SPRD_A,
                     p * config.V3_GRID_MIN_PCT) if plan_sprd else 0.0,

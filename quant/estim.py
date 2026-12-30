@@ -2,8 +2,8 @@
 """v5个股情况估算层(2026-11-19 用户指令, 信息层·不参与任何自动决策)
 
 继承v4管线零改动, 仅在扫描与日报侧补充三块信息:
-①关键价位: 核心支撑=MA20(回踩确认锚) / 强支撑=近PICK_V5_SUP_N日最低;
-  压力=近PICK_V5_RES_N1日最高, 强压力=近PICK_V5_RES_N2日最高(与压力同价不重复列)
+①关键价位: 核心支撑=MA20(回踩确认锚) / 强支撑=近PICK_V6_SUP_N日最低;
+  压力=近PICK_V6_RES_N1日最高, 强压力=近PICK_V6_RES_N2日最高(与压力同价不重复列)
 ②当日情况: 位置档位(回踩确认/中位/近新高) + 当日涨跌幅 + 量能状态(vr)
 ③入仓时机: 按位置档位与价位生成具体操作建议(支撑企稳低吸/突破压力跟随等)
 引擎仍按v4信号执行买卖; 时机建议仅供人工参考, 实盘采纳需先lab回测验证(项目铁律)。
@@ -17,10 +17,10 @@ def _f(x):
 
 
 def snapshot(bars):
-    """v5价位快照(与picker._v3_factors同源bars, 末端为已收盘bar; 无未来函数):
+    """v5价位快照(与picker._v6_factors同源bars, 末端为已收盘bar; 无未来函数):
     res1压力(近N1日高) / res2强压力(近N2日高, 同价不列) / sup1核心支撑(MA20)
     / sup2强支撑(近N日低) / pct_chg当日涨跌"""
-    n1, n2, ns = config.PICK_V5_RES_N1, config.PICK_V5_RES_N2, config.PICK_V5_SUP_N
+    n1, n2, ns = config.PICK_V6_RES_N1, config.PICK_V6_RES_N2, config.PICK_V6_SUP_N
     closes = [b["close"] for b in bars]
     highs = [b["high"] for b in bars]
     lows = [b["low"] for b in bars]
@@ -38,7 +38,7 @@ def pos_state(e):
     b = e.get("bias")
     if b is None:
         return None
-    if b <= config.PICK_V5_PULL_BIAS:
+    if b <= config.PICK_V6_PULL_BIAS:
         return "回踩确认"
     return "中位" if b <= 0.10 else "近新高"
 
@@ -57,10 +57,10 @@ def levels_txt(e):
     """关键价位说明行: 支撑(MA20/近低); 压力(近高/强高)"""
     s = f"支撑{_f(e.get('sup1'))}(MA20)"
     if e.get("sup2") is not None:
-        s += f" / {_f(e['sup2'])}({config.PICK_V5_SUP_N}日低)"
-    s += f"; 压力{_f(e.get('res1'))}({config.PICK_V5_RES_N1}日高)"
+        s += f" / {_f(e['sup2'])}({config.PICK_V6_SUP_N}日低)"
+    s += f"; 压力{_f(e.get('res1'))}({config.PICK_V6_RES_N1}日高)"
     if e.get("res2") is not None:
-        s += f" / {_f(e['res2'])}({config.PICK_V5_RES_N2}日高)"
+        s += f" / {_f(e['res2'])}({config.PICK_V6_RES_N2}日高)"
     return s
 
 
@@ -79,7 +79,7 @@ def entry_plan(e, gate_open=True):
         stop = e.get("sup2")
         plan = (f"回踩确认: 现价贴近MA20回踩位, 时机=支撑{sup1}上方企稳"
                 "(收阳/缩量止跌)分批低吸; 跌破"
-                + (f"{_f(stop)}({config.PICK_V5_SUP_N}日低)或MA20失守即止损观望"
+                + (f"{_f(stop)}({config.PICK_V6_SUP_N}日低)或MA20失守即止损观望"
                    if stop is not None else "MA20失守即止损观望"))
     elif st == "中位":
         plan = (f"中位: 时机=回调至支撑{sup1}(MA20)附近企稳低吸; "

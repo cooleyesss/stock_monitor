@@ -10,7 +10,7 @@ def _is_st(name):
 
 def _is_hot(e):
     """特别好机会判定(2026-11-10 用户规则: 非常好的机会可忽略调仓日和冷却期):
-    v3=候选池多因子分>=PICK_HOT_V3_SCORE; v2.5=20日动量>=PICK_HOT_MOM"""
-    if config.PICK_V3_EN:
-        return e.get("score") is not None and e["score"] >= config.PICK_HOT_V3_SCORE
+    v3=候选池多因子分>=PICK_HOT_V6_SCORE; v2.5=20日动量>=PICK_HOT_MOM"""
+    if config.PICK_V6_EN:
+        return e.get("score") is not None and e["score"] >= config.PICK_HOT_V6_SCORE
     return e.get("mom", 0.0) >= config.PICK_HOT_MOM

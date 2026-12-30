@@ -197,7 +197,7 @@ def _pool_best(state, cal, rep_date, extra_exclude=()):
     v3口径(与回测一致): 只认当日刷新的候选(全市场每日重扫, 无需跨日累积),
     按多因子分排序(极端沉底), 连板行情判定停用
     冷却豁免(2026-11-10 用户规则): 特别好机会(_is_hot达标)忽略冷却期参与择优"""
-    v3 = config.PICK_V3_EN
+    v3 = config.PICK_V6_EN
     zt_on = (picker.limitup_market_on()
              if config.PICK_EXTREME_EN and not v3 else False)
     out = []
@@ -289,7 +289,7 @@ def _daily_pool_scan(state, rep_date, cal, dry, sel=None, idx_bars=None):
     # 每日都计算池内择优(调仓日按此实际建仓; 非调仓日供日报展示当前Top)
     invested = {x["code"] for x in (sel or {}).get("invested", [])}
     obs_best, zt_on = _pool_best(state, cal, rep_date, extra_exclude=invested)
-    if config.PICK_V3_EN:
+    if config.PICK_V6_EN:
         snap = sorted(pool.values(),
                       key=lambda x: -(x["score"] if x.get("score") is not None
                                       else -1e9))[:config.PICK_POOL_TOPN]

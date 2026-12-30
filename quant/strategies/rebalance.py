@@ -115,7 +115,7 @@ def _rebalance(state, rep_date, cal, dry, idx_bars=None, scan=None):
     """调仓日: ①清仓子账户现金归集入池 ②按全局选股规则补入新标的(次日开盘买入)
     触发条件(2026-10-30 弹性调仓): 常规到期due(每PICK_REBAL个交易日) / 持股低于
     下限early(提前补仓) / 候选池特别好机会hot(2026-11-10 用户规则: 忽略调仓日与
-    冷却期临时建仓, v3按多因子分PICK_HOT_V3_SCORE判定; 大盘门控关闭时hot不触发);
+    冷却期临时建仓, v3按多因子分PICK_HOT_V6_SCORE判定; 大盘门控关闭时hot不触发);
     在管达上限封顶; v3模式加大盘门控(上证收盘<MA20暂停新开仓, 持仓退出不受影响)
     scan: 非调仓日前置扫描的picker.select结果(好机会旁路复用, 全天仅一次全市场扫描;
     其passing已由_daily_pool_scan入池, 本函数不再重复入池/扫描)
@@ -198,7 +198,7 @@ def _rebalance(state, rep_date, cal, dry, idx_bars=None, scan=None):
                 if _is_st(e.get("name")) or any(t["code"] == e["code"] for t in targets):
                     continue
                 sel.setdefault("new_closes", {})[e["code"]] = e["close"]
-                if config.PICK_V3_EN:
+                if config.PICK_V6_EN:
                     reason = (e.get("reason")
                               or f"多因子{e.get('score', 0):+.2f}"
                               f" | 中期动量{e.get('m120', 0) * 100:+.0f}%"
@@ -208,7 +208,7 @@ def _rebalance(state, rep_date, cal, dry, idx_bars=None, scan=None):
                     if e.get("in_main"):
                         reason += " | ★主线内优先"
                     if trig == "hot":
-                        reason += f" | ⭐特别好机会(分≥{config.PICK_HOT_V3_SCORE:.1f}" \
+                        reason += f" | ⭐特别好机会(分≥{config.PICK_HOT_V6_SCORE:.1f}" \
                                   f"豁免调仓日/冷却期)"
                 else:
                     reason = (f"{e.get('board_disp') or (e['board_kind_cn'] + '·' + e['board_name'])}"
@@ -266,7 +266,7 @@ def _rebalance(state, rep_date, cal, dry, idx_bars=None, scan=None):
     btxt = (f"行业板块{sel.get('board_n', 0)}个(全市场)" if sel.get("v3")
             else f"热门板块{len(sel['boards'])}个")
     gtxt = (f", 门控{'放行' if gate_ok else '关闭(' + gate_txt + ')'}"
-            if config.PICK_V3_EN and config.PICK_V3_GATE_MA else "")
+            if config.PICK_V6_EN and config.PICK_V6_GATE_MA else "")
     account.append_log(
         f"{rep_date} 选股扫描({sel['trig_txt']}, 在管{n_busy}/{config.PICK_MAX_HOLD}): "
         f"{btxt}{gtxt}, 候选{sel['cand_n']}只, "

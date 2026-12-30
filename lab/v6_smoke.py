@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""v5估算层冒烟测试(lab垂直隔离·不触生产): estim单元 + _pool_section渲染验证
+"""v6估算层冒烟测试(lab垂直隔离·不触生产): estim单元 + _pool_section渲染验证
 
-运行: python lab/v5_smoke.py
+运行: python lab/v6_smoke.py
 验证点:
 1) snapshot价位快照(压力/支撑/MA20/当日涨跌)无未来函数且量级合理
 2) 位置档位(回踩确认/中位/近新高)与量能状态分档
 3) entry_plan三档位+门控开关+极端沉底的时机文案
-4) engine._pool_section v5新列渲染(当日情况/支撑压力/入池涨跌/时机节)
+4) engine._pool_section v6新列渲染(当日情况/支撑压力/入池涨跌/时机节)
 """
 import os
 import sys
@@ -56,7 +56,7 @@ print("   回踩确认(开门):", p_open)
 print("   中位:", p_mid)
 print("   近新高:", p_hi)
 
-# ---- 4) _pool_section v5渲染(假条目, 门控关闭场景) ----
+# ---- 4) _pool_section v6渲染(假条目, 门控关闭场景) ----
 from quant import report  # noqa: E402  (2026-12-02: 日报文案已自quant/engine.py迁至quant/report.py)
 
 state = {"accounts": {}}
@@ -79,26 +79,26 @@ obs = ([ent1, ent2], [ent1, ent2], False, {})
 menv = {"idx": {"close": 3350.0, "ma20": 3360.0}}  # 模拟门控关闭
 out = report._pool_section(obs, state, cal, "2026-11-19", menv=menv)
 assert "当日情况" in out and "支撑/压力" in out and "入池涨跌" in out
-assert "入仓时机(v5·信息层)" in out
+assert "入仓时机(v6·信息层)" in out
 assert "[大盘门控关闭" in out          # 门控前缀
 assert "邮储银行" in out and "招商银行" in out
 assert "回踩确认" in out               # 当日情况档位
-assert "行业z" in out                  # v5打分: 六因子主表列
-assert "行业分位" in out               # v5打分: 打分卡brank行
+assert "行业z" in out                  # v6打分: 六因子主表列
+assert "行业分位" in out               # v6打分: 打分卡brank行
 assert "78%" in out                   # brank原始值渲染
-print("4) _pool_section v5渲染 ✓(当日情况/支撑压力/入池涨跌/行业z/打分卡行业分位)")
+print("4) _pool_section v6渲染 ✓(当日情况/支撑压力/入池涨跌/行业z/打分卡行业分位)")
 
-# ---- 5) 回退开关验证: PICK_V5_EN=False 回纯v4展示 ----
+# ---- 5) 回退开关验证: PICK_V6_INFO_EN=False 回基础展示口径 ----
 import config_quant as config  # noqa: E402
-config.PICK_V5_EN = False
+config.PICK_V6_INFO_EN = False
 out_v4 = report._pool_section(obs, state, cal, "2026-11-19", menv=menv)
 assert "当日情况" not in out_v4 and "入仓时机" not in out_v4
 assert "[回踩确认]" in out_v4          # v4归档口径: 位置标签挂回名称
 assert "入池" in out_v4
-config.PICK_V5_EN = True
-print("5) V5开关回退 ✓(False=纯v4展示, 位置标签回名称)")
+config.PICK_V6_INFO_EN = True
+print("5) V6开关回退 ✓(False=基础展示口径, 位置标签回名称)")
 
-# ---- 6) _zscore_v5单元: 继承v4内核+z_brank+六因子score ----
+# ---- 6) _zscore_v6单元: 继承v6内核+z_brank+六因子score ----
 from quant import picker  # noqa: E402
 
 cands = [{"code": "A", "m120": 0.20, "mom20": 0.05, "vol20": 0.020,
@@ -109,27 +109,27 @@ cands = [{"code": "A", "m120": 0.20, "mom20": 0.05, "vol20": 0.020,
           "bias": 0.01, "vr": 0.90, "brank": None}]
 extra = [{"code": "D", "m120": 0.12, "mom20": 0.04, "vol20": 0.020,
           "bias": 0.02, "vr": 1.10, "brank": 0.1}]
-picker._zscore_v5(cands, extra)
+picker._zscore_v6(cands, extra)
 # z_brank截面: cands brank=[0.9,0.5] -> mu=0.7, sd=0.2
 assert abs(cands[0]["z_brank"] - 1.0) < 1e-9
 assert abs(cands[1]["z_brank"] + 1.0) < 1e-9
 assert cands[2]["z_brank"] == 0.0          # brank缺失 -> z=0中性
 assert abs(extra[0]["z_brank"] + 3.0) < 1e-9   # extra共用cands截面mu/sd
 for c in cands:
-    v5s = (config.PICK_V5_W["mom"] * c["z_m120"] + config.PICK_V5_W["rev"] * c["z_mom20"]
-           + config.PICK_V5_W["vol"] * c["z_vol20"] + config.PICK_V5_W["pull"] * c["z_bias"]
-           + config.PICK_V5_W["vr"] * c["z_vr"] + config.PICK_V5_W["brank"] * c["z_brank"])
-    assert abs(c["score"] - v5s) < 1e-9, "score=v4内核五项+brank"
+    v6s = (config.PICK_V6_SCORE_W["mom"] * c["z_m120"] + config.PICK_V6_SCORE_W["rev"] * c["z_mom20"]
+           + config.PICK_V6_SCORE_W["vol"] * c["z_vol20"] + config.PICK_V6_SCORE_W["pull"] * c["z_bias"]
+           + config.PICK_V6_SCORE_W["vr"] * c["z_vr"] + config.PICK_V6_SCORE_W["brank"] * c["z_brank"])
+    assert abs(c["score"] - v6s) < 1e-9, "score=v4内核五项+brank"
 assert abs(cands[2]["score"] - (0.5 * cands[2]["z_m120"] + 1.0 * cands[2]["z_mom20"]
                                 + 1.0 * cands[2]["z_vol20"] + 0.5 * cands[2]["z_bias"]
                                 + 0.5 * cands[2]["z_vr"])) < 1e-9  # None中性=纯v4分
-print("6) _zscore_v5 ✓(继承v4内核, z_brank截面, extra同参, None中性)")
+print("6) _zscore_v6 ✓(继承v6内核, z_brank截面, extra同参, None中性)")
 
-# ---- 7) 打分开关回退: PICK_V5_SCORE_EN=False 回v4五因子 ----
-config.PICK_V5_SCORE_EN = False
+# ---- 7) 打分开关回退: PICK_V6_SCORE_EN=False 回v6五因子 ----
+config.PICK_V6_SCORE_EN = False
 out_v4s = report._pool_section(obs, state, cal, "2026-11-19", menv=menv)
 assert "行业z" not in out_v4s and "行业分位" not in out_v4s
 assert "当日情况" in out_v4s              # 估算层展示不受打分开关影响
-config.PICK_V5_SCORE_EN = True
-print("7) 打分开关回退 ✓(SCORE_EN=False=回v4五因子, 估算层展示保留)")
+config.PICK_V6_SCORE_EN = True
+print("7) 打分开关回退 ✓(SCORE_EN=False=回v6五因子, 估算层展示保留)")
 print("\nALL_PASS")

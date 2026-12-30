@@ -164,6 +164,317 @@ def _market_realtime(asof):
     return out
 
 
+# ================= 首页成交额条(2026-12-29) =================
+# 口径: 沪深两市(上证1.000001+深成指0.399001)合计成交额
+#   盘中 "较昨日" = 今日开盘至当前累计 vs 昨日同一时刻累计(与同花顺涨跌分布同口径)
+#   "预测今日"   = 当前累计 / 近5个交易日同一时刻累计占全天比例的均值(占比外推,
+#                  比纯线性×240/已开市分钟更贴合早盘成交集中的规律); 占比缺失才退线性
+#   盘后/历史日  = 全天对全天, 预测值即实际全天
+_AMT_BAR_CACHE = {"ts": 0.0, "data": None}
+_AMT_BAR_TTL = 30.0
+_AMT_TRENDS_STATE = [0, 0.0]      # [连续失败次数, 熔断到期epoch]
+_AMT_TRENDS_FAIL_BREAK = 3
+_AMT_TRENDS_DOWN_SEC = 180.0
+
+
+def _amount_fetch_trends(secid, ndays=5):
+    """东财指数1分钟分时(最近ndays个交易日): 返回 ['YYYY-MM-DD HH:MM,成交额(元)', ...]"""
+    import requests
+    r = requests.get(
+        "https://push2his.eastmoney.com/api/qt/stock/trends2/get",
+        params={"secid": secid,
+                "fields1": "f1,f2,f3,f8", "fields2": "f51,f57",
+                "iscr": 0, "ndays": ndays},
+        timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+    r.raise_for_status()
+    return ((r.json().get("data") or {}).get("trends")) or []
+
+
+def _amount_fetch_sina():
+    """新浪沪深指数实时累计成交额(元): sh000001+sz399001 -> (合计, 日期, HH:MM); 缺一返回None"""
+    import requests
+    r = requests.get(config.SINA_HQ_HOST + "/list=sh000001,sz399001",
+                     timeout=8,
+                     headers={"User-Agent": "Mozilla/5.0",
+                              "Referer": "https://finance.sina.com.cn"})
+    r.encoding = "gbk"
+    total = 0.0
+    dt = hm = None
+    got = 0
+    for ln in r.text.splitlines():
+        try:
+            body = ln.split('="', 1)[1]
+            f = body.rstrip('";\r').split(",")
+            amt = float(f[9])                    # 指数f9=今日累计成交额(元)
+            if amt <= 0 or len(f) < 32:
+                continue
+            total += amt
+            dt, hm = f[30], f[31][:5]
+            got += 1
+        except (IndexError, ValueError):
+            continue
+    return (total, dt, hm) if got == 2 and dt else None
+
+
+_AMT_TX_STATE = [0, 0.0]      # 腾讯分时兜底源 [连续失败次数, 熔断到期epoch]
+
+
+def _amount_fetch_trends_tx(secid):
+    """腾讯指数历史分时(最近约5个交易日), 对齐 _amount_fetch_trends 的返回:
+    ['YYYY-MM-DD HH:MM,累计成交额(元)', ...]。
+    2026-12-29 东财 push2his 被IP限流(全子域 RemoteDisconnected)时的容灾源;
+    实测沪深合计与新浪实时累计分毫不差, 12-28全天合计11346亿口径一致。"""
+    import requests
+    code = {"1.000001": "sh000001", "0.399001": "sz399001"}.get(secid)
+    if not code:
+        return []
+    r = requests.get(
+        "https://web.ifzq.gtimg.cn/appstock/app/day/query",
+        params={"code": code}, timeout=8,
+        headers={"User-Agent": "Mozilla/5.0"})
+    r.raise_for_status()
+    node = ((r.json().get("data") or {}).get(code)) or {}
+    out = []
+    for day in node.get("data") or []:
+        if not isinstance(day, dict):
+            continue
+        ds = str(day.get("date") or "")
+        if len(ds) != 8 or not ds.isdigit():
+            continue
+        d_iso = f"{ds[:4]}-{ds[4:6]}-{ds[6:8]}"
+        prev_cum = 0.0
+        for ln in day.get("data") or []:
+            p = str(ln).split()
+            # 行格式: "HHMM 现价 累计成交量(手) 累计成交额(元)" —— 末列是当日累计
+            if len(p) < 4 or len(p[0]) != 4 or not p[0].isdigit():
+                continue
+            try:
+                cum_amt = float(p[3])
+            except ValueError:
+                continue
+            if cum_amt <= 0:
+                continue
+            if cum_amt < prev_cum:
+                prev_cum = cum_amt          # 快照异常回退: 不产生负增量
+                continue
+            minute_amt = cum_amt - prev_cum  # 差分回单分钟增量, 对齐东财f57语义
+            prev_cum = cum_amt
+            out.append(f"{d_iso} {p[0][:2]}:{p[0][2:]},{minute_amt:.2f}")
+    return out
+
+
+# ================= 全市场实时涨跌家数(2026-12-29) =================
+# 主源: 东财push2ex「涨跌分布」getTopicZDFenBu, 23个涨跌幅桶按正负汇总
+#   (沪深A股口径, 与同花顺涨跌分布条一致); 兜底: iFinD实时报表 limit_counts
+#   全失败返回 None, 前端隐藏家数行——不编造
+_BREADTH_CACHE = {"ts": 0.0, "data": None}
+_BREADTH_TTL_OK = 60.0
+_BREADTH_TTL_FAIL = 15.0
+
+
+def _market_breadth_live():
+    age = time.time() - _BREADTH_CACHE["ts"]
+    if _BREADTH_CACHE["ts"] and (
+            (_BREADTH_CACHE["data"] is not None and age < _BREADTH_TTL_OK)
+            or (_BREADTH_CACHE["data"] is None and age < _BREADTH_TTL_FAIL)):
+        return _BREADTH_CACHE["data"]
+    out = None
+    try:
+        import requests
+        r = requests.get(
+            "https://push2ex.eastmoney.com/getTopicZDFenBu",
+            params={"ut": "7eea3edcaed734bea9cbfc24409ed989",
+                    "dpt": "wz.ztzt", "Pageindex": 0, "pagesize": 200,
+                    "sort": "zdf:desc"},
+            timeout=8,
+            headers={"User-Agent": "Mozilla/5.0",
+                     "Referer": "https://quote.eastmoney.com/ztb/"})
+        data = r.json().get("data") or {}
+        buckets = {}
+        for d in data.get("fenbu") or []:
+            for k, v in d.items():
+                try:
+                    buckets[int(k)] = int(v or 0)
+                except (TypeError, ValueError):
+                    continue
+        if buckets:
+            qd = str(data.get("qdate") or "")
+            out = {"up": sum(v for k, v in buckets.items() if k > 0),
+                   "down": sum(v for k, v in buckets.items() if k < 0),
+                   "flat": buckets.get(0, 0),
+                   "date": f"{qd[:4]}-{qd[4:6]}-{qd[6:8]}" if len(qd) == 8 else qd,
+                   "src": "em_fenbu"}
+    except Exception:
+        out = None
+    if out is None:
+        try:
+            from common import mkt_breadth
+            lim = mkt_breadth.limit_counts(save=False) or {}
+            if lim.get("up") is not None and lim.get("down") is not None:
+                dt = str(lim.get("dt") or "")
+                out = {"up": int(lim["up"]), "down": int(lim["down"]),
+                       "flat": None,
+                       "date": f"{dt[:4]}-{dt[4:6]}-{dt[6:8]}" if len(dt) == 8 else dt,
+                       "src": "ifind"}
+        except Exception:
+            out = None
+    _BREADTH_CACHE.update(ts=time.time(), data=out)
+    return out
+
+
+def _market_amount_bar():
+    """大盘研判卡片量能面板(成交额/较昨日/预测 + 涨跌家数); 只读+30秒缓存。"""
+    cached = _AMT_BAR_CACHE["data"]
+    if cached is not None and time.time() - _AMT_BAR_CACHE["ts"] < _AMT_BAR_TTL:
+        return cached
+
+    def _finish(out):
+        if out.get("ok"):
+            try:
+                out["breadth"] = _market_breadth_live()
+            except Exception:
+                out["breadth"] = None
+        _AMT_BAR_CACHE.update(ts=time.time(), data=out)
+        return out
+
+    now = datetime.datetime.now()
+    today = now.date().isoformat()
+    hm = now.strftime("%H:%M")
+
+    # 1) 近5日分时, 沪深合并到 (日期, HH:MM) -> 成交额
+    #    主源东财 push2his; 连续失败熔断期间或返回空时, 用腾讯 day/query 容灾
+    merged = {}
+
+    def _merge_rows(rows):
+        n = 0
+        for ln in rows:
+            p = ln.split(",")
+            if len(p) < 2 or " " not in p[0]:
+                continue
+            d, t = p[0].split(" ")
+            merged[(d, t)] = merged.get((d, t), 0.0) + float(p[1])
+            n += 1
+        return n
+
+    em_ok = False
+    if time.time() >= _AMT_TRENDS_STATE[1]:
+        try:
+            for secid in ("1.000001", "0.399001"):
+                _merge_rows(_amount_fetch_trends(secid))
+            if not merged:
+                raise RuntimeError("trends empty")
+            _AMT_TRENDS_STATE[0] = 0
+            em_ok = True
+        except Exception:
+            _AMT_TRENDS_STATE[0] += 1
+            if _AMT_TRENDS_STATE[0] >= _AMT_TRENDS_FAIL_BREAK:
+                _AMT_TRENDS_STATE[1] = time.time() + _AMT_TRENDS_DOWN_SEC
+            merged = {}
+
+    if not em_ok and time.time() >= _AMT_TX_STATE[1]:
+        try:
+            for secid in ("1.000001", "0.399001"):
+                _merge_rows(_amount_fetch_trends_tx(secid))
+            if not merged:
+                raise RuntimeError("tx trends empty")
+            _AMT_TX_STATE[0] = 0
+        except Exception:
+            _AMT_TX_STATE[0] += 1
+            if _AMT_TX_STATE[0] >= _AMT_TRENDS_FAIL_BREAK:
+                _AMT_TX_STATE[1] = time.time() + _AMT_TRENDS_DOWN_SEC
+
+    by_day = {}
+    for (d, t), amt in merged.items():
+        by_day.setdefault(d, []).append((t, amt))
+    dates = sorted(by_day)
+
+    def _day_full_cum(d, upto=None):
+        rows = sorted(by_day.get(d) or [])
+        full = sum(a for _, a in rows)
+        cum = sum(a for t, a in rows if upto is None or t <= upto)
+        return full, cum
+
+    # 2) 今日实时累计: 新浪优先, 东财今日分时兜底
+    cur = cur_dt = cur_hm = None
+    try:
+        sr = _amount_fetch_sina()
+        if sr:
+            cur, cur_dt, cur_hm = sr
+    except Exception:
+        sr = None
+    if cur is None and today in by_day:
+        _, cur = _day_full_cum(today, hm)
+        cur_dt, cur_hm = today, hm
+
+    # 3) 锚定交易日 anchor 及其前一交易日 prev_date
+    if cur_dt == today and cur is not None:
+        anchor = today
+    elif dates:
+        anchor = dates[-1]                      # 盘前/周末/接口无今日: 最近交易日
+        cur, _ = _day_full_cum(anchor)
+        cur_dt, cur_hm = anchor, "15:00"
+    else:
+        return _finish({"ok": False})
+    prev_dates = [d for d in dates if d < anchor]
+    prev_date = prev_dates[-1] if prev_dates else None
+    if prev_date is None or cur is None:
+        return _finish({"ok": False})
+    prev_full, _ = _day_full_cum(prev_date)
+    _, prev_same = _day_full_cum(prev_date, cur_hm or hm)
+    if prev_full <= 0:
+        return _finish({"ok": False})
+
+    # 4) 盘中(工作日且15:05前且锚定今日): 同时段对比 + 占比外推; 否则全天口径
+    is_live = (anchor == today and now.weekday() < 5 and hm < "15:05")
+    if is_live:
+        ratios = []
+        for d in [x for x in dates if x < today][-5:]:
+            full, cum = _day_full_cum(d, cur_hm or hm)
+            if full > 0 and 0.05 < cum / full < 0.98:
+                ratios.append(cum / full)
+        if ratios:
+            ratio = sum(ratios) / len(ratios)
+            pred = cur / ratio if ratio > 0 else None
+            method = "ratio5"
+        else:
+            try:
+                from common import quotes as _q
+                om = _q._market_open_minutes(now)
+            except Exception:
+                om = 0
+            pred = cur * 240.0 / om if om >= 10 else None
+            ratio = None
+            method = "linear"
+        diff = cur - prev_same
+        out = {
+            "ok": True, "mode": "live", "basis": "same_time", "method": method,
+            "date": anchor, "ts": cur_hm,
+            "cur_yi": round(cur / 1e8, 1),
+            "prev_yi": round(prev_full / 1e8, 1),
+            "prev_same_yi": round(prev_same / 1e8, 1),
+            "diff_yi": round(diff / 1e8, 1),
+            "pred_yi": round(pred / 1e8, 1) if pred else None,
+            "pred_chg": round(pred / prev_full - 1, 4) if pred else None,
+            "pred_diff_yi": round(pred / 1e8 - prev_full / 1e8, 1) if pred else None,
+            "ratio": round(ratio, 3) if ratio else None,
+        }
+    else:
+        diff = cur - prev_full
+        out = {
+            "ok": True, "mode": "closed", "basis": "full_day", "method": "actual",
+            "date": anchor, "ts": "15:00",
+            "cur_yi": round(cur / 1e8, 1),
+            "prev_yi": round(prev_full / 1e8, 1),
+            "prev_same_yi": round(prev_full / 1e8, 1),
+            "diff_yi": round(diff / 1e8, 1),
+            "pred_yi": round(cur / 1e8, 1),
+            "pred_chg": round(cur / prev_full - 1, 4),
+            "pred_diff_yi": round(diff / 1e8, 1),
+            "ratio": None,
+        }
+    return _finish(out)
+
+
 def market():
     """首页默认取当天；当天未开盘/无行情时取上一实际交易日。"""
     try:
@@ -225,6 +536,7 @@ def market():
         "volume": (bars[-1].get("vol") if bars else None),   # 最近交易日成交量(手)
         "notes": v.get("notes") or [],
         "realtime": _market_realtime(home_asof),
+        "amount_bar": _market_amount_bar(),
     }
 
 
@@ -307,7 +619,11 @@ def _mainline_realtime():
     return out
 
 
+# _day_leaders 结果缓存: key -> (expire_epoch, out)
+# 历史交易日数据不可变 -> inf 永久; 当日盘中涨停池/题材原因会变化且接口可能限流抖动,
+# 只短缓存 _LEADERS_TTL_TODAY 秒, 到期重算自愈(2026-12-29 修复空细分被永久冻结)
 _LEADERS_CACHE = {}
+_LEADERS_TTL_TODAY = 120
 
 
 _SECTOR_STAT = {}
@@ -423,32 +739,54 @@ def _sector_pct_median(dt, sector):
     return val
 
 
-def _day_leaders(dt, sector):
-    """某日主线板块内的领涨股(连板高度优先)与中军股(成交额优先)"""
-    key = (str(dt), str(sector))
-    if key in _LEADERS_CACHE:
-        return _LEADERS_CACHE[key]
-    out = {"leaders": [], "core": []}
+def _day_leaders(dt, sector, fam=None):
+    """某日领涨/中军/未上板核心: 有题材族时按族取(跨行业, 领涨与中军不重复),
+    无强题材时回退主线行业口径; segments=细分赛道分组(弹窗折叠区)"""
+    key = (str(dt), str(sector), str(fam))
+    _hit = _LEADERS_CACHE.get(key)
+    if _hit and time.time() < _hit[0]:
+        return _hit[1]
+    out = {"leaders": [], "core": [], "offboard": [], "segments": [], "scope": ""}
     try:
-        from common import quotes
-        rows = quotes.fetch_zt_pool_rows(dt) or []
-        sec = [r for r in rows
-               if sector and (sector in (r.get("hybk") or "")
-                              or (r.get("hybk") or "") in sector)]
-        pool = sec or rows
+        from common import quotes, theme_tag
 
         def pack(r):
-            return {"name": r.get("n"), "code": str(r.get("c")),
-                    "lbc": r.get("lbc") or 1,
-                    "amount": r.get("amount") or 0,
-                    "fund": r.get("fund") or 0}
-        ld = sorted(pool, key=lambda r: (-(r.get("lbc") or 1),
-                                        -(r.get("amount") or 0)))[:5]
-        core = sorted(pool, key=lambda r: -(r.get("amount") or 0))[:5]
-        out = {"leaders": [pack(r) for r in ld], "core": [pack(r) for r in core]}
+            return {"name": r.get("n") or r.get("name"), "code": str(r.get("c") or r.get("code")),
+                    "lbc": r.get("lbc") or 1, "amount": r.get("amount") or 0,
+                    "fund": r.get("fund") or 0, "tags": r.get("tags") or []}
+
+        rows_all = quotes.fetch_zt_pool_rows(dt) or []
+        mem = theme_tag.family_members(dt, fam) if fam else []
+        # 族内家数不足5家或占当日涨停不到25%时视为"无强题材", 回退行业口径(避免弱族把杂票当中军)
+        if len(mem) >= 5 and len(mem) >= 0.25 * max(len(rows_all), 1):
+            maxlb = max(x.get("lbc") or 1 for x in mem)          # 领涨=连板最高那一档, 其余全部归中军
+            ld = [x for x in sorted(mem, key=lambda x: -(x.get("amount") or 0))
+                  if (x.get("lbc") or 1) == maxlb][:2]
+            seen = {x["code"] for x in ld}
+            core = [x for x in sorted(mem, key=lambda x: -(x.get("amount") or 0))
+                    if x["code"] not in seen][:6]
+            out = {"leaders": [pack(x) for x in ld], "core": [pack(x) for x in core],
+                   "offboard": theme_tag.family_offboard(dt, fam),
+                   "segments": theme_tag.family_segments(dt, fam),
+                   "scope": f"{fam}产业链"}
+        else:
+            sec = [r for r in rows_all
+                   if sector and (sector in (r.get("hybk") or "")
+                                  or (r.get("hybk") or "") in sector)]
+            pool = sec or rows_all
+            maxlb = max((r.get("lbc") or 1) for r in pool) if pool else 1
+            ld = [r for r in sorted(pool, key=lambda r: -(r.get("amount") or 0))
+                  if (r.get("lbc") or 1) == maxlb][:2]
+            seen = {str(r.get("c")) for r in ld}
+            core = [r for r in sorted(pool, key=lambda r: -(r.get("amount") or 0))
+                    if str(r.get("c")) not in seen][:6]
+            out = {"leaders": [pack(r) for r in ld], "core": [pack(r) for r in core],
+                   "offboard": [], "segments": [], "scope": sector or ""}
     except Exception:
         pass
-    _LEADERS_CACHE[key] = out
+    _is_today = str(dt)[:10] == datetime.date.today().isoformat()
+    _expire = (time.time() + _LEADERS_TTL_TODAY) if _is_today else float("inf")
+    _LEADERS_CACHE[key] = (_expire, out)
     return out
 
 
@@ -464,7 +802,15 @@ def mainline():
     # 盘中实时记录允许晚于 home_asof(收盘K线尚未落盘)
     live = _mainline_realtime()
     if live and live.get("dt"):
-        days = [d for d in days if str(d.get("dt")) != str(live["dt"])] + [live]
+        same = next((d for d in days if str(d.get("dt")) == str(live["dt"])), None)
+        if same and not _in_trading_window():
+            live = None      # 盘后以落盘记录为准(含收盘家数与题材板块涨幅), 盘中快照只用于盘中/落盘缺失
+        else:
+            if same:         # 盘中快照可能由旧版本生成: 用落盘记录补齐缺失字段
+                for k, v in same.items():
+                    if live.get(k) is None and v is not None:
+                        live[k] = v
+            days = [d for d in days if str(d.get("dt")) != str(live["dt"])] + [live]
     days_desc = sorted(days, key=lambda d: d.get("dt", ""), reverse=True)
     latest = days_desc[0] if days_desc else {}
     timeline = []
@@ -482,8 +828,11 @@ def mainline():
             "sh_pct": d.get("sh_pct"),
             "leader": d.get("leader"), "market_leader": d.get("market_leader"),
             "break": d.get("break"),
+            "tag_theme": d.get("tag_theme"),     # 题材口径(涨停原因标签+产业链族), 取不到为None
             "live": bool(d.get("live")),
-            "leaders": _day_leaders(d.get("dt"), d.get("sector")),
+            "leaders": _day_leaders(d.get("dt"), d.get("sector"),
+                                    next(iter(((d.get("tag_theme") or {}).get("families") or [])),
+                                         {}).get("name")),
         })
     th, sc = None, None
     try:
@@ -710,12 +1059,132 @@ def _build_stocks(positions, live, last_prices, now=None):
     return out
 
 
-def _tt_overview(st, dh, today_trades, unclosed, total_asset, cash):
+def _tt_live_pnl(st, px):
+    """盘中实时「今日净T盈亏」(2026-12-29):
+    daily_history 的今日收盘行只在收盘 EOD 流程写入, 盘中 dh[-1] 仍是上一交易日,
+    直接取会让看板卡片整天冻结在昨日数字。这里与 ttrade.account.build_eod_summary 同口径:
+    T腿FIFO配对(闭合腿=已回补, 未闭合腿按现价浮动), 腿盈亏已扣双边费用;
+    累计净 = cum_ledger 台账浮动盈亏 - 累计费用(同 EOD net_cum 公式)。"""
+    try:
+        from ttrade.account import t_leg_pairs
+        from ttrade.ledger import t_pnl
+        trades = st.get("today_trades") or []
+        _info, rows = t_leg_pairs(trades, px or {})
+        realized = floating = 0.0
+        for r in rows:
+            pn = float(r[5] or 0.0)
+            if str(r[6] or "").startswith("已闭合"):
+                realized += pn
+            else:
+                floating += pn
+        last_prices = st.get("last_prices") or {}
+        gross_cum = 0.0
+        for c, led in (st.get("cum_ledger") or {}).items():
+            gross_cum += t_pnl(led, float((px or {}).get(c)
+                                          or last_prices.get(c) or 0))
+        return {
+            "today_net": round(realized + floating, 2),
+            "today_realized": round(realized, 2),
+            "today_floating": round(floating, 2),
+            "today_fees": st.get("today_fee") or 0,
+            "cum_net": round(gross_cum - float(st.get("cum_fee") or 0), 2),
+        }
+    except Exception:
+        return None
+
+
+def _tt_trade_enrich(trades, px):
+    """今日逐笔成交补充展示字段(2026-12-29 用户需求):
+      基础价 = 该笔配对腿的成交价(未回补/未平腿用最新价作浮动基准)
+      单笔盈亏 = 该笔成交分摊的价差盈亏, 已扣本笔分摊费用
+      同一T的两条腿各摊一半, 因此该列合计 ≈ 今日净T盈亏, 不会重复计量
+    返回 {id(成交记录): {base_price, pnl, pnl_kind}}
+    """
+    res = {}
+    try:
+        from ttrade.account import t_leg_pairs
+        _info, rows, details = t_leg_pairs(trades, px or {}, with_detail=True)
+    except Exception:
+        return res
+
+    def acc(t, base, qty, pnl, kind, state, is_open=False):
+        d = res.setdefault(id(t), {"base": 0.0, "bq": 0, "pnl": 0.0,
+                                   "kind": kind, "state": state,
+                                   "mq": 0, "oq": 0})
+        if base:
+            d["base"] += float(base) * qty
+            d["bq"] += qty
+        d["pnl"] += float(pnl or 0)
+        d["oq" if is_open else "mq"] += qty
+
+    for pair, legs in zip(rows, details):
+        if not legs:
+            continue
+        status = str(pair[6] or "")
+        if len(legs) == 1:                       # 隔日T / 未回补单腿
+            t, q = legs[0]
+            if status.startswith("未平") or status.startswith("未回补"):
+                st_short = "未回补" if status.startswith("未回补") else "未平T仓"
+                acc(t, (px or {}).get(t.get("code")) or t.get("price"),
+                    q, pair[5], "浮动", st_short, is_open=True)
+            else:                                # 隔日T: 昨买价为基础价
+                acc(t, t.get("yday_buy") or pair[2], q, pair[5], "已实现", "已闭合")
+            continue
+        buy = next((x for x in legs if x[0].get("side") == "buy"), None)
+        sell = next((x for x in legs if x[0].get("side") == "sell"), None)
+        if not buy or not sell:
+            continue
+        q = buy[1]
+        bp = float(buy[0].get("price") or 0)
+        sp = float(sell[0].get("price") or 0)
+        gross = q * (sp - bp)
+        for t, qq in legs:
+            other = sp if t is buy[0] else bp       # 对手腿价 = 本笔基础价
+            f_all = float(t.get("fee") or 0)
+            f_share = f_all * (qq / t["qty"]) if t.get("qty") else 0.0
+            acc(t, other, qq, gross / 2.0 - f_share, "已实现", "已闭合")
+    # 状态以"是否仍有未配对股数"为准: 同一笔可能既参与闭合配对又有余量未配对,
+    # 只要 oq>0 就按未回补/未平T仓展示(2026-12-29 修复全部误判为已闭合)
+    for t in trades:
+        d = res.get(id(t))
+        if d and d["oq"] > 0:
+            d["state"] = "未回补" if t.get("side") == "sell" else "未平T仓"
+    for d in res.values():
+        d["base_price"] = round(d["base"] / d["bq"], 3) if d["bq"] else None
+        d["pnl"] = round(d["pnl"], 2)
+    return res
+
+
+def _tt_overview(st, dh, today_trades, unclosed, total_asset, cash,
+                 live_pnl=None):
     """T 侧账户概况(与日报 summary 同口径):
-    当前总资产/可用现金/累计费用/今日·累计净T/今日买卖笔数/历史胜率"""
-    prev = dh[-2] if len(dh) >= 2 else {}
-    today_dh = dh[-1] if dh else {}
+    当前总资产/可用现金/累计费用/今日·累计净T/今日买卖笔数/历史胜率。
+    今日盈亏优先级: 收盘已写入的今日 daily_history 行 > 盘中实时试算 live_pnl
+    > 最近一个交易日行(开盘前/rollover 后无当日成交时)。"""
+    today_key = st.get("today") or ""
+    idx = next((i for i, d in enumerate(dh) if d.get("date") == today_key), -1)
+    if idx >= 0:
+        today_dh = dh[idx]
+        prev = dh[idx - 1] if idx >= 1 else {}
+    elif live_pnl:
+        today_dh = {}
+        prev = dh[-1] if dh else {}      # 最新历史行=上一交易日, 作"较昨日"基准
+    else:
+        today_dh = dh[-1] if dh else {}
+        prev = dh[-2] if len(dh) >= 2 else {}
     trades = today_trades or []
+    if live_pnl and idx < 0:
+        v_net = live_pnl["today_net"]
+        v_real = live_pnl["today_realized"]
+        v_float = live_pnl["today_floating"]
+        v_fees = live_pnl["today_fees"]
+        v_cum = live_pnl["cum_net"]
+    else:
+        v_net = today_dh.get("t_pnl_net")
+        v_real = today_dh.get("t_realized")
+        v_float = today_dh.get("t_floating")
+        v_fees = today_dh.get("fees")
+        v_cum = today_dh.get("cum_net")
     buy = sum(1 for t in trades
               if "买" in (t.get("side_txt") or "")
               or str(t.get("side") or "").upper().startswith("B"))
@@ -732,11 +1201,11 @@ def _tt_overview(st, dh, today_trades, unclosed, total_asset, cash):
         "prev_total": prev_total,
         "day_chg": (round(total_asset - prev_total, 2)
                     if prev_total and total_asset else None),
-        "today_net": today_dh.get("t_pnl_net"),
-        "today_realized": today_dh.get("t_realized"),
-        "today_floating": today_dh.get("t_floating"),
-        "today_fees": today_dh.get("fees"),
-        "cum_net": today_dh.get("cum_net"),
+        "today_net": v_net,
+        "today_realized": v_real,
+        "today_floating": v_float,
+        "today_fees": v_fees,
+        "cum_net": v_cum,
         "prev_cum_net": prev.get("cum_net"),
         "today_buy": buy, "today_sell": sell,
         "today_unclosed": len(unclosed or []),
@@ -851,6 +1320,21 @@ def watch_remove(code):
     return {"ok": True}
 
 
+def _attach_concept(*lists):
+    """给个股行附细分题材标签(同花顺概念; 本地缓存优先, 缺失的后台渐进补齐, 不阻塞接口)"""
+    codes = [str(r.get("code")) for lst in lists for r in (lst or []) if r.get("code")]
+    if not codes:
+        return
+    try:
+        from common import stock_concept
+        tags = stock_concept.get_tags(list(dict.fromkeys(codes)))
+    except Exception:
+        return
+    for lst in lists:
+        for r in (lst or []):
+            r["concept"] = tags.get(str(r.get("code"))) or []
+
+
 def ttrade():
     st = _state_ttrade()
     if not st:
@@ -953,12 +1437,53 @@ def ttrade():
                 "vr": lq.get("vr") if isinstance(lq.get("vr"), (int, float)) else None,
             })
     total_asset = cash + total_mv
+    _attach_concept(pos_rows, watch_rows)
     base_total = float(baseline.get("total_asset") or 0)
     today_dh = next((d for d in dh if d.get("date") == today), {})
+    # 盘中 daily_history 尚无今日行(EOD 收盘流程才写入): 用实时价对成交流水试算,
+    # 否则"今日净T盈亏"卡片会一直显示上一交易日数字(2026-12-29 修复)
+    px_all = dict(last_prices)
+    for _c, _q in (live or {}).items():
+        if isinstance(_q, dict) and _q.get("price"):
+            px_all[_c] = _q["price"]
+    live_pnl = (_tt_live_pnl(st, px_all)
+                if (today_trades or st.get("today_ledger")) else None)
+    if today_dh:
+        pnl_net, pnl_real, pnl_float, pnl_fees, cum_net = (
+            today_dh.get("t_pnl_net"), today_dh.get("t_realized"),
+            today_dh.get("t_floating"), today_dh.get("fees"),
+            today_dh.get("cum_net"))
+    elif live_pnl:
+        pnl_net, pnl_real, pnl_float, pnl_fees, cum_net = (
+            live_pnl["today_net"], live_pnl["today_realized"],
+            live_pnl["today_floating"], live_pnl["today_fees"],
+            live_pnl["cum_net"])
+    else:
+        _last_dh = dh[-1] if dh else {}
+        pnl_net, pnl_real, pnl_float, pnl_fees, cum_net = (
+            _last_dh.get("t_pnl_net"), _last_dh.get("t_realized"),
+            _last_dh.get("t_floating"), _last_dh.get("fees"),
+            _last_dh.get("cum_net"))
     unclosed = [{"code": c, **(v3_legs[c] or {})} for c in v3_legs
                 if (v3_legs.get(c) or {}).get("qty", 0) > 0]
     trades_desc = sorted(today_trades, key=lambda t: (t.get("date", ""), t.get("time", "")),
                          reverse=True)
+    # 逐笔补充基础价/单笔盈亏(2026-12-29): 需对原始成交记录算, 用 id() 映射回描述列表
+    tr_extra = _tt_trade_enrich(today_trades, px_all)
+    tr_rows = []
+    for t in trades_desc:
+        ex = tr_extra.get(id(t)) or {}
+        tr_rows.append({"date": t.get("date"), "time": t.get("time"),
+                        "code": t.get("code"), "name": t.get("name"),
+                        "side": t.get("side"), "side_txt": t.get("side_txt"),
+                        "qty": t.get("qty"), "price": t.get("price"),
+                        "amount": t.get("amount"), "fee": t.get("fee"),
+                        "shares_before": t.get("shares_before"),
+                        "shares_after": t.get("shares_after"),
+                        "base_price": ex.get("base_price"),
+                        "pnl": ex.get("pnl"), "pnl_kind": ex.get("kind"),
+                        "state": ex.get("state"),
+                        "note": t.get("note"), "strat": t.get("strat")})
     # t_plan
     plan_head, plan_rows = _read_csv(config.T_PLAN_CSV)
     plan = []
@@ -970,20 +1495,15 @@ def ttrade():
         "today": today, "cash": _fmt(cash), "baseline": baseline,
         "total_asset": _fmt(total_asset),
         "account_pnl_vs_baseline": _fmt(total_asset - base_total) if base_total else None,
-        "today_pnl_net": today_dh.get("t_pnl_net"),
-        "today_realized": today_dh.get("t_realized"),
-        "today_floating": today_dh.get("t_floating"),
-        "today_fees": today_dh.get("fees"),
+        "today_pnl_net": pnl_net,
+        "today_realized": pnl_real,
+        "today_floating": pnl_float,
+        "today_fees": pnl_fees,
         "today_trades_count": len(today_trades),
-        "cum_net": (dh[-1].get("cum_net") if dh else None),
+        "cum_net": cum_net,
         "positions": pos_rows,
         "watch": watch_rows,
-        "today_trades": [{"date": t.get("date"), "time": t.get("time"),
-                          "code": t.get("code"), "name": t.get("name"),
-                          "side": t.get("side"), "side_txt": t.get("side_txt"),
-                          "qty": t.get("qty"), "price": t.get("price"),
-                          "note": t.get("note"), "strat": t.get("strat")}
-                         for t in trades_desc],
+        "today_trades": tr_rows,
         "unclosed_legs": unclosed,
         "daily_history": [{"date": d.get("date"), "n_trades": d.get("n_trades"),
                            "t_pnl_net": d.get("t_pnl_net"),
@@ -994,7 +1514,8 @@ def ttrade():
         "data_ts": data_ts,
         "stocks": stocks,
         # 账户概况(2026-12-11): 与 T 侧日报同口径, 供看板"账户概况·资金曲线"使用
-        "overview": _tt_overview(st, dh, today_trades, unclosed, total_asset, cash),
+        "overview": _tt_overview(st, dh, today_trades, unclosed, total_asset, cash,
+                                 live_pnl=live_pnl),
     }
 
 
@@ -1241,6 +1762,7 @@ def quant():
             "reason": (d.get("reason") or "").strip(), "leg": d.get("leg") or "",
         })
     trade_log.sort(key=lambda x: (x["date"] or "", x["ts"] or ""), reverse=True)
+    _attach_concept(pos_rows, candidate_rows)
     return {
         "init_date": st.get("init_date"), "today": today,
         "baseline_total": _fmt(baseline_total),

@@ -11,7 +11,7 @@ from . import (  # noqa: E402,F401  (进出场规则: 顺序=decide询问顺序)
     exit_tier_trail,     # 阶梯移动止盈
     exit_tier_stop,      # 阶梯止损
     exit_chandelier,     # 吊灯止损(v3默认退出)
-    exit_ma10,           # MA10趋势破位(v2.5退出, PICK_V3_EXIT非chand时)
+    exit_ma10,           # MA10趋势破位(v2.5退出, PICK_V6_EXIT非chand时)
     exit_replace,        # 时间成本替换(满仓时横盘持仓让位, 2026-12-15方案B)
     exit_scalp_leg,      # scalp腿止盈/止损/超时
     no_reentry,          # v3空仓不自动重入

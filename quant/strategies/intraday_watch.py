@@ -72,8 +72,8 @@ def chand_line(bars, today=None):
 
     if today and dt(bars[-1]) == today:
         bars = bars[:-1]
-    n = getattr(config, "PICK_V3_CHAND_N", 22)
-    k = getattr(config, "PICK_V3_CHAND_K", 2.0)
+    n = getattr(config, "PICK_V6_CHAND_N", 22)
+    k = getattr(config, "PICK_V6_CHAND_K", 2.0)
     if len(bars) < n + 14:
         return None
     closes = [gv(b, 2, "close") for b in bars]

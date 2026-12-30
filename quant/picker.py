@@ -57,8 +57,8 @@ def select(held=None, cool_dates=None, lookback=None, topk=None, deadline=None,
     cool_dates = cool_dates or {}
     topk = topk or config.PICK_TOPK
     if deadline is None:
-        deadline = time.time() + config.PICK_V3_TIMEOUT
-    return _select_v3(held, cool_dates, topk, deadline, rep_date=rep_date)
+        deadline = time.time() + config.PICK_V6_TIMEOUT
+    return _select_v6(held, cool_dates, topk, deadline, rep_date=rep_date)
 
 
 def _limit_pct(code):
@@ -72,7 +72,7 @@ def _disp_board(p):
 
 
 def brief_reason(p):
-    if p.get("score") is not None:      # v3多因子: 分数+关键因子展示
+    if p.get("score") is not None:      # v6多因子: 分数+关键因子展示
         return (f"多因子{p['score']:+.2f}"
                 f" | 中期动量{p.get('m120', 0) * 100:+.0f}%"
                 f" | 20日{p['mom'] * 100:+.1f}%"
@@ -83,8 +83,8 @@ def brief_reason(p):
             + (" | ⚠连板极端" if p.get("extreme") else ""))
 
 
-# ---------------- v4 机构多因子模式(2026-11-18图片策略融合定版, PICK_V4_EN=True启用;
-#   v3管线+vr量比因子, 三轮回测依据见config_quant.py PICK_V3_W注释) ----------------
+# ---------------- v6 机构多因子模式(2026-11-18图片策略融合定版, PICK_V4_EN=True启用;
+#   v6管线+vr量比因子, 三轮回测依据见config_quant.py PICK_V6_W注释) ----------------
 # 与旧模式差异(全部与 bt_quant_v3.py 回测逐句同口径):
 #   宇宙: 全市场行业板块(~86个)成分股按成交额前15, 替代"热门板块预筛"
 #         (多因子打分自带截面择优, 无需板块动量预筛; 回测已含该差异)
@@ -93,8 +93,8 @@ def brief_reason(p):
 #   打分: 截面z-score四因子加权(中期动量/短期反转/低波动/回踩乖离), extreme沉底
 #   连板行情优先逻辑停用(回测未含); 入选即买(engine挂次日开盘BUY单)
 
-def _v3_factors(bars):
-    """v3因子快照(与bt_quant_v3.snap同口径, 无未来函数)
+def _v6_factors(bars):
+    """v6因子快照(与bt_quant_v3.snap同口径, 无未来函数)
     返回 (ok, why, f): ok=过门槛; why=未过原因(计入skip); f=因子dict"""
     if len(bars) < 131:                     # m120需closes[j-130]
         return False, "日K不足", None
@@ -106,8 +106,8 @@ def _v3_factors(bars):
         return False, "门槛未达", None
     cl = closes[j]
     ma20up = ind["ma20"][j - 5] is not None and ma20 > ind["ma20"][j - 5]
-    skip_n = config.PICK_V3_MOM_SKIP
-    m120 = closes[j - skip_n] / closes[j - skip_n - config.PICK_V3_MOM_SPAN] - 1
+    skip_n = config.PICK_V6_MOM_SKIP
+    m120 = closes[j - skip_n] / closes[j - skip_n - config.PICK_V6_MOM_SPAN] - 1
     mom20 = cl / closes[j - 20] - 1
     r5 = cl / closes[j - 5] - 1
     bias = cl / ma20 - 1
@@ -119,21 +119,21 @@ def _v3_factors(bars):
     vr = ((sum(b["vol"] for b in bars[j - 4:j + 1]) / 5.0) / (v20 / 20.0)
           if v20 > 0 else 1.0)
     if not (cl > ma20 and cl > ma60 and ma20up
-            and m120 >= config.PICK_V3_MOM_MIN
-            and bias <= config.PICK_V3_BIAS_MAX
-            and r5 <= config.PICK_V3_R5_MAX
-            and mom20 <= config.PICK_V3_R20_MAX):
+            and m120 >= config.PICK_V6_MOM_MIN
+            and bias <= config.PICK_V6_BIAS_MAX
+            and r5 <= config.PICK_V6_R5_MAX
+            and mom20 <= config.PICK_V6_R20_MAX):
         return False, "门槛未达", None
     return True, "", {"m120": m120, "mom20": mom20, "r5": r5,
                       "bias": bias, "vol20": vol20, "vr": vr}
 
 
-def _zscore_v3(cands, extra=()):
+def _zscore_v6_core(cands, extra=()):
     """截面z-score(总体标准差, 与bt_quant_v3._zscore同口径) + 加权合成多因子分
     extra: 同门槛但被冷却剔除的候选(2026-11-10好机会豁免冷却期需要可比分数):
     z参数(mu/sd)只由cands(可投候选)决定, 保持与回测口径完全一致;
     extra仅套用同一组参数补算分数, 不影响cands的打分与排序"""
-    w = config.PICK_V3_W
+    w = config.PICK_V6_W
 
     def _z(key, sign):
         xs = [sign * c[key] for c in cands]
@@ -153,12 +153,12 @@ def _zscore_v3(cands, extra=()):
                       + w.get("vr", 0.0) * c["z_vr"])
 
 
-def _zscore_v5(cands, extra=()):
-    """v5打分(2026-11-19 brank采纳): 继承v4内核(_zscore_v3原样调用不动) +
-    行业分位brank第六因子; PICK_V5_W六因子加权; brank缺失记z=0中性(回测同口径)
+def _zscore_v6(cands, extra=()):
+    """v6打分(2026-11-19 brank采纳): 继承v6内核(_zscore_v6_core原样调用不动) +
+    行业分位brank第六因子; PICK_V6_SCORE_W六因子加权; brank缺失记z=0中性(回测同口径)
     半年窗口回测: 基线+20.7% -> +27.0%(brank0.5), 全档0.25~1.0均稳健跑赢且MDD改善"""
-    _zscore_v3(cands, extra)               # 归档v4内核: 五因子z+score(随后覆盖)
-    w = config.PICK_V5_W
+    _zscore_v6_core(cands, extra)               # 归档v6内核: 五因子z+score(随后覆盖)
+    w = config.PICK_V6_SCORE_W
     xs = [c["brank"] for c in cands if c.get("brank") is not None]
     mu = sum(xs) / len(xs) if xs else 0.0
     sd = (sum((x - mu) ** 2 for x in xs) / len(xs)) ** 0.5 if xs else 0.0
@@ -170,7 +170,7 @@ def _zscore_v5(cands, extra=()):
                       + w["vr"] * c["z_vr"] + w["brank"] * c["z_brank"])
 
 
-def _v3_extreme(code, bars, mom20, r5):
+def _v6_extreme(code, bars, mom20, r5):
     """v3极端标记(与bt_quant_v3.snap逐句同口径): 近10日涨停>=3 或
     20日涨幅>=100% 或 5日涨幅>=30% (独立于PICK_EXTREME_EN, v3始终计算)"""
     lp = _limit_pct(code)
@@ -181,7 +181,7 @@ def _v3_extreme(code, bars, mom20, r5):
             or r5 >= config.PICK_EXTREME_R5)
 
 
-def _v3_reason(p, rank, n):
+def _v6_reason(p, rank, n):
     """v3入选理由(2026-11-05用户需求"看不懂为什么选他"): 不重复因子数值
     (日报因子表已有), 只解释入选逻辑: 门槛事实+两大截面亮点+综合分排名"""
     if p.get("score") is None:
@@ -200,14 +200,14 @@ def _v3_reason(p, rank, n):
     return why
 
 
-def _select_v3(held, cool_dates, topk, deadline, rep_date=None):
+def _select_v6(held, cool_dates, topk, deadline, rep_date=None):
     """v3多因子选股主流程: 全市场行业板 -> 硬过滤 + 门槛 -> z-score打分 -> TopK
     返回结构与旧模式兼容(passing/picks/skip), 增v3/board_n字段"""
     skip = {config.PICK_EXCLUDE_NAME: 0, "ST": 0, "日K不足": 0, "低价": 0,
             "流动性不足": 0, "行情失败": 0, "门槛未达": 0, "冷却中": 0,
             "数据滞后": 0}
     res = {"v3": True, "boards": [], "board_n": 0, "cand_n": 0, "passing": [],
-           "picks": [], "skip": skip, "lookback": config.PICK_V3_MOM_SPAN}
+           "picks": [], "skip": skip, "lookback": config.PICK_V6_MOM_SPAN}
     boards = None
     cands = []
     # 扫描宇宙(行业板->成分股)已拆为独立插件 quant/strategies/universe.py(逐字迁出, 逻辑未改)
@@ -229,7 +229,7 @@ def _select_v3(held, cool_dates, topk, deadline, rep_date=None):
                         "board_disp": c.get("board_disp", ""),
                         "board_mom": c.get("board_mom", 0.0)} for c in cands]
 
-    v5s = config.PICK_V5_EN and config.PICK_V5_SCORE_EN   # v5打分(brank)开关
+    v5s = config.PICK_V6_INFO_EN and config.PICK_V6_SCORE_EN   # v6打分(brank)开关
     bm_acc = {}                             # v5: 板块->mom20列表(硬过滤后全口径, 同bt)
     passing = []
     for c in cands:
@@ -238,8 +238,8 @@ def _select_v3(held, cool_dates, topk, deadline, rep_date=None):
             break
         try:
             bars = quotes.fetch_kline_bars_cached(
-                c["code"], klt=101, lmt=config.PICK_V3_MOM_SPAN
-                + config.PICK_V3_MOM_SKIP + 20)
+                c["code"], klt=101, lmt=config.PICK_V6_MOM_SPAN
+                + config.PICK_V6_MOM_SKIP + 20)
         except Exception:
             skip["行情失败"] += 1
             continue
@@ -254,20 +254,20 @@ def _select_v3(held, cool_dates, topk, deadline, rep_date=None):
         if v5s and len(bars) >= 21 and bars[-21]["close"] > 0:
             bm_acc.setdefault(c["board_bk"], []).append(
                 bars[-1]["close"] / bars[-21]["close"] - 1)
-        ok, why2, f = _v3_factors(bars)
+        ok, why2, f = _v6_factors(bars)
         if not ok:
             skip[why2] += 1
             continue
         p = {**c, **f, "mom": f["mom20"], "close": bars[-1]["close"], "bars": bars}
-        p["extreme"] = _v3_extreme(p["code"], bars, p["mom"], f["r5"])
-        if config.PICK_V5_EN:                 # v5估算层价位快照(信息层, 不参与打分)
+        p["extreme"] = _v6_extreme(p["code"], bars, p["mom"], f["r5"])
+        if config.PICK_V6_INFO_EN:                 # v6估算层价位快照(信息层, 不参与打分)
             p.update(estim.snapshot(bars))
         passing.append(p)
     if v5s and bm_acc:
         # brank行业分位(与bt_quant_v3同口径): 板块mom20均值(成员>=3)在全市场
         # 有效板块中的分位; 板块无效/成员不足记None -> z=0中性
         bmean = {b: sum(v) / len(v) for b, v in bm_acc.items()
-                 if len(v) >= config.PICK_V5_BRANK_MIN_MEMBERS}
+                 if len(v) >= config.PICK_V6_BRANK_MIN_MEMBERS}
         bmv = sorted(bmean.values())
         for p in passing:
             bm = bmean.get(p["board_bk"])
@@ -287,14 +287,14 @@ def _select_v3(held, cool_dates, topk, deadline, rep_date=None):
         elig.append(p)
     if elig:
         if v5s:
-            _zscore_v5(elig, cooled)     # v5六因子(继承v4内核+brank)
+            _zscore_v6(elig, cooled)     # v6六因子(继承v6内核+brank)
         else:
-            _zscore_v3(elig, cooled)     # 归档v4五因子(零改动)
+            _zscore_v6_core(elig, cooled)     # 归档v6五因子(零改动)
         elig.sort(key=lambda x: (x["extreme"], -x["score"]))
     passing.sort(key=lambda x: (x.get("extreme", False),
                                 -(x["score"] if x.get("score") is not None else -1e9)))
     for i, p in enumerate(passing, 1):
-        p["reason"] = _v3_reason(p, i, len(passing))
+        p["reason"] = _v6_reason(p, i, len(passing))
     # 极端标的不优先(回测同款): 非极端优先取TopK, 全为极端时才轮到极端
     picks = ([p for p in elig if not p["extreme"]][:topk] or elig[:topk])
     res["passing"] = passing

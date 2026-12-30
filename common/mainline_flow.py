@@ -8,6 +8,9 @@
   逆势   = 大盘缩量(上证成交额环比下降) 且 涨停家数环比扩张 ≥ EXPAND_TH
   断板   = 前一交易日空间龙(全市场连板最高)今日跌出涨停池
   空间龙头 = 当日**主线板块内**连板最高的个股(与 common.succession 的"板块内连板最高=新龙头"一致)
+  题材口径 = 当日涨停原因标签聚合 + 产业链族跨行业覆盖(common.theme_tag, 2026-12-24):
+            行业口径按主营业务唯一归类, 会把同一条产业链切成多个行业(机器人被拆成通用设备/汽车零部),
+            故额外并列出"市场实际在炒什么", 两套口径并列展示、互不覆盖、都不进入交易决策
 
 口径与数据来源:
   涨停池    东财 push2ex(fetch_zt_pool_rows), 官方仅保留约15个交易日 -> 本模块每日落盘积累历史
@@ -24,7 +27,7 @@ import json
 import os
 
 import config_common as config
-from common import mkt_breadth, mkt_data, quotes
+from common import mkt_breadth, mkt_data, quotes, theme_tag
 
 FILE = os.path.join(config.DATA_DIR, "common", "mainline_flow.json")
 DEFAULT_DAYS = 15
@@ -128,6 +131,13 @@ def _day_record(dt, rows, prev_record, sh_bar, prev_sh_bar):
     leader = _pick_leader(rows, sector)
     if leader and (leader.get("lbc") or 1) < 2:
         leader = None                      # 板块内全为首板时不标"空间龙头"
+    # 题材口径(2026-12-24): 行业口径会把同一条产业链切成多个行业, 这里用涨停原因标签并列展示;
+    # 取不到(接口失败/无数据)则留空, 不影响行业口径任何字段
+    try:
+        sec_by = {str(r.get("c")): r.get("hybk") for r in rows}
+        tag_theme = theme_tag.day_tags(dt, sec_by)
+    except Exception:
+        tag_theme = None
     return {
         "dt": dt,
         "sector": sector, "sector_zt": n, "sector_first": first.get(sector, 0),
@@ -136,7 +146,7 @@ def _day_record(dt, rows, prev_record, sh_bar, prev_sh_bar):
         "state": tags[0], "tags": tags,
         "shrink": shrink, "amt": amt, "prev_amt": prev_amt,
         "break": brk, "leader": leader, "market_leader": market_leader,
-        "leader_pool": pool,
+        "leader_pool": pool, "tag_theme": tag_theme,
         "breadth_up": truth.get("up"), "breadth_down": truth.get("down"),
         "sh_close": float(sh_bar.get("close")) if sh_bar else None,
         "sh_pct": None,
@@ -164,6 +174,10 @@ def build(days=DEFAULT_DAYS, refresh=False, save=True):
         rec = _day_record(dt, rows, prev, sh_bar, prev_bar)
         if not rec:
             continue
+        # 题材口径取数失败(接口异常/旧进程旧配置)时保留已算好的旧值, 不用 None 覆盖历史
+        old = recs.get(dt) or {}
+        if rec.get("tag_theme") is None and old.get("tag_theme"):
+            rec["tag_theme"] = old["tag_theme"]
         if sh_bar and prev_bar and float(prev_bar.get("close") or 0) > 0:
             rec["sh_pct"] = round(float(sh_bar["close"]) / float(prev_bar["close"]) - 1, 4)
         recs[dt] = rec
@@ -206,6 +220,8 @@ def print_table(res, days=10):
         if chg is not None:
             line += f" 环比{chg * 100:+.0f}%"
         print(line)
+        if r.get("tag_theme"):
+            print("   题材: " + theme_tag.summary(r["tag_theme"], r.get("total_zt")))
         if brk:
             print(f"   断板: {brk.get('name')}({brk.get('code')}) 前日{brk.get('prev_lbc')}板")
         if ld:

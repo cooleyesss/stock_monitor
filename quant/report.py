@@ -190,7 +190,7 @@ def _build_plans(state, bars_map, cal, rep_date):
                              "超跌腿出场", "-", f"{a['sh']}股(全清)", "-", cond])
                 continue
             miss = ("吊灯线(22日最高收盘-2×ATR)"
-                    if config.PICK_V3_EN and config.PICK_V3_EXIT == "chand" else "MA10")
+                    if config.PICK_V6_EN and config.PICK_V6_EXIT == "chand" else "MA10")
             rows.append([nm, notify.colored("⚪持有", config.C_GRAY), "🛑 趋势破位离场",
                          "-", f"{a['sh']}股(全清)", "-",
                          _br(f"收盘跌破{miss} → 次日开盘离场",
@@ -238,10 +238,10 @@ def _build_plans(state, bars_map, cal, rep_date):
                   f"常规每{config.PICK_REBAL}个交易日一次 · 持股目标"
                   f"{config.PICK_MIN_HOLD}~{config.PICK_MAX_HOLD}只 · 达上限封顶"]
     if config.PICK_HOT_EN:
-        th = (f"多因子分≥{config.PICK_HOT_V3_SCORE:.1f}" if config.PICK_V3_EN
+        th = (f"多因子分≥{config.PICK_HOT_V6_SCORE:.1f}" if config.PICK_V6_EN
               else f"20日动量≥{config.PICK_HOT_MOM * 100:.0f}%")
         pool_notes.append(f"🔥 候选池特别好机会({th})可忽略调仓日与冷却期临时建仓")
-    if config.PICK_V3_EN:
+    if config.PICK_V6_EN:
         pool_notes.append("🚦 大盘门控: 上证收盘<MA20时暂停新开仓")
     rows.append([notify.colored("选股池", config.C_GRAY),
                  notify.colored("💰资金", config.C_GRAY), "调仓与建仓", "-", "-",
@@ -250,9 +250,9 @@ def _build_plans(state, bars_map, cal, rep_date):
     return {"cards": cards, "rows": rows}
 
 
-def _sel_section_v3(sel, state):
-    """日报"智能选股·v3多因子"节(2026-11-04回测重构): 门控状态+候选因子表+剔除统计"""
-    body = notify.sec(f"智能选股·v3多因子({sel['rep_date']} 调仓"
+def _sel_section_v6(sel, state):
+    """日报"智能选股·v6多因子"节(2026-11-04回测重构): 门控状态+候选因子表+剔除统计"""
+    body = notify.sec(f"智能选股·v6多因子({sel['rep_date']} 调仓"
                       + (f"·{sel['trig_txt']}" if sel.get("trig_txt") else "") + ")")
     if sel.get("gate_txt"):
         ok = sel.get("gate_ok", True)
@@ -279,13 +279,15 @@ def _sel_section_v3(sel, state):
         body += notify.table(["候选股票", "多因子分", "中期动量120日", "20日涨幅",
                               "乖离MA20", "波动率", "现价", "处理"], rows)
     else:
-        body += notify.colored("无通过v3门槛的候选", config.C_GRAY)
+        body += notify.colored("无通过v6门槛的候选", config.C_GRAY)
     for p in sel["passing"][:6]:
         if p.get("reason"):
             body += notify.colored(f"{p['name']}: {p['reason']}", config.C_GRAY)
     sk = sel["skip"]
+    _univ_cn = ("概念板成分股" if getattr(config, "UNIV_MODE", "industry") == "concept"
+                else "行业板成分股")
     body += notify.colored(
-        f"候选{sel['cand_n']}只({sel.get('board_n', 0)}个行业板成分股) | "
+        f"候选{sel['cand_n']}只({sel.get('board_n', 0)}个{_univ_cn}) | "
         f"无权限{sk.get(config.PICK_EXCLUDE_NAME, 0)} ST{sk.get('ST', 0)} "
         f"日K不足{sk.get('日K不足', 0)} 低价{sk.get('低价', 0)} "
         f"流动性不足{sk.get('流动性不足', 0)} 行情失败{sk.get('行情失败', 0)} "
@@ -293,7 +295,7 @@ def _sel_section_v3(sel, state):
         f"门槛=趋势内回调(收盘>MA20/60且MA20上行, 120日跳段动量≥0, 乖离≤15%, "
         f"5日≤6%, 20日≤45%) | 打分=0.5×中期动量+1×短期反转+1×低波+0.5×回踩乖离 | "
         + (f"冷却{config.PICK_COOLDOWN}日禁再买(特别好机会"
-           f"(分≥{config.PICK_HOT_V3_SCORE:.1f})可豁免) | "
+           f"(分≥{config.PICK_HOT_V6_SCORE:.1f})可豁免) | "
            if config.PICK_COOLDOWN > 0 else
            "卖出后可立即再买(冷却已取消2026-12-02) | ")
         + f"选股池现金{state.get('pool_cash', 0.0):,.2f}元", config.C_GRAY)
@@ -366,11 +368,11 @@ def _mainline_note(res):
 
 
 def _sel_section(sel, state):
-    """日报"智能选股"节(兼容旧动量模式/短线共振模式/v3多因子模式)"""
+    """日报"智能选股"节(兼容旧动量模式/短线共振模式/v6多因子模式)"""
     if not sel:
         return notify.sec("智能选股") + notify.colored(
             "本轮非调仓日或选股未启用(PICK_ENABLED)", config.C_GRAY)
-    return _sel_section_v3(sel, state)
+    return _sel_section_v6(sel, state)
 
 
 def _zbar_html(z, half=30, vmax=2.5, h=9):
@@ -402,7 +404,7 @@ def _zcell(z):
     return notify.colored(f"{z:+.2f}", c)
 
 
-def _v4_pos_tag(e):
+def _v6_pos_tag(e):
     """位置档位标签(仿图片): 按收盘距MA20乖离分档"""
     b = e.get("bias")
     if b is None:
@@ -412,7 +414,7 @@ def _v4_pos_tag(e):
     return "[中位]" if b <= 0.10 else "[近新高]"
 
 
-# 打分明细行: (候选原始值键, 因子名, 权重键, 原始值格式); 键与picker._zscore_v3/_zscore_v5一致
+# 打分明细行: (候选原始值键, 因子名, 权重键, 原始值格式); 键与picker._zscore_v6_core/_zscore_v6一致
 _V4_FACTS = (("m120", "中期动量", "mom", "{:.2%}"),
              ("mom20", "短期反转", "rev", "{:.2%}"),
              ("vol20", "低波动", "vol", "{:.2%}"),
@@ -424,9 +426,9 @@ _V5_FACTS = _V4_FACTS + (("brank", "行业分位", "brank", "{:.0%}"),)   # 分�
 def _scorecard(e):
     """单候选逐因子打分明细表(仿图片'候选评分总览'):
     原始值 + z分图形条 + 截面z分 + 权重 + 贡献分, 合计=综合分
-    v5打分开启时六因子(+行业分位brank), 否则v4五因子(归档口径)"""
-    v5s = config.PICK_V5_EN and config.PICK_V5_SCORE_EN
-    w = config.PICK_V5_W if v5s else config.PICK_V3_W
+    v6打分开启时六因子(+行业分位brank), 否则v6五因子(归档口径)"""
+    v5s = config.PICK_V6_INFO_EN and config.PICK_V6_SCORE_EN
+    w = config.PICK_V6_SCORE_W if v5s else config.PICK_V6_W
     rows = []
     for fk, fn, wk, fmt in (_V5_FACTS if v5s else _V4_FACTS):
         raw, z = e.get(fk), e.get("z_" + fk)
@@ -464,13 +466,13 @@ def _tag_str(e):
 def _pool_section(obs, state, cal, rep_date, menv=None):
     """日报"候选观察池"节(用户规则②③: 每日扫描累积入池, 每日给出池内择优,
     调仓日按池内择优实际建仓; 排序方向看连板行情)
-    v5估算层(2026-11-19): 主表新增当日情况/支撑压力/入池涨跌列, 择优Top3附入仓时机;
-    PICK_V5_EN=False时回纯v4展示口径(位置标签挂名称, 无价位/时机)"""
+    v6估算层(2026-11-19): 主表新增当日情况/支撑压力/入池涨跌列, 择优Top3附入仓时机;
+    PICK_V6_INFO_EN=False时回纯v6基础展示口径(位置标签挂名称, 无价位/时机)"""
     snap, obs_best, zt_on = obs[0], obs[1], obs[2]
-    v5 = config.PICK_V5_EN
-    v5s = v5 and config.PICK_V5_SCORE_EN   # v5打分(brank第六因子)开启
-    gate_open = True                       # v5门控状态(从menv大盘快照推, 缺失fail-open)
-    if v5 and config.PICK_V3_EN and config.PICK_V3_GATE_MA and menv:
+    v5 = config.PICK_V6_INFO_EN
+    v5s = v5 and config.PICK_V6_SCORE_EN   # v6打分(brank第六因子)开启
+    gate_open = True                       # v6门控状态(从menv大盘快照推, 缺失fail-open)
+    if v5 and config.PICK_V6_EN and config.PICK_V6_GATE_MA and menv:
         ix = menv.get("idx") or {}
         if ix.get("ma20") and ix.get("close"):
             gate_open = ix["close"] > ix["ma20"]
@@ -480,12 +482,12 @@ def _pool_section(obs, state, cal, rep_date, menv=None):
             "今日扫描无过门槛候选(池子为空); 保鲜期%d个交易日, 超龄自动出池"
             % config.PICK_POOL_KEEP, config.C_GRAY)
     held = {c for c, a in state["accounts"].items() if a["sh"] > 0}
-    v3 = config.PICK_V3_EN
+    v3 = config.PICK_V6_EN
     rows = []
     for e in snap[:12]:
         nm = f"{e['name']}({e['code']})"
         if v3 and e.get("score") is not None and not v5:
-            nm += notify.colored(_v4_pos_tag(e), config.C_GRAY)   # v4归档口径
+            nm += notify.colored(_v6_pos_tag(e), config.C_GRAY)   # v6归档口径
         if e["code"] in held:
             nm += notify.colored(" [已持仓]", config.C_GRAY)
         if _pool_cool(state, e["code"], cal, rep_date):
@@ -568,19 +570,19 @@ def _pool_section(obs, state, cal, rep_date, menv=None):
             body += (notify.colored(f"#{i} {e['name']}({e['code']}) ",
                                     config.C_RED)
                      + notify.colored(f"综合分{e['score']:+.2f}", config.C_GRAY)
-                     + notify.colored(_v4_pos_tag(e) or "-", config.C_GRAY)
+                     + notify.colored(_v6_pos_tag(e) or "-", config.C_GRAY)
                      + notify.colored(f" · {e.get('reason', '')}",
                                       config.C_GRAY))
             body += _scorecard(e)
             if v5:
                 plan = estim.entry_plan(e, gate_open=gate_open)
                 if plan:
-                    body += notify.colored(f"入仓时机(v5·信息层): {plan}",
+                    body += notify.colored(f"入仓时机(v6·信息层): {plan}",
                                            config.C_ORANGE)
         if v5s:
-            _w = config.PICK_V5_W
+            _w = config.PICK_V6_SCORE_W
             body += notify.colored(
-                "评分口径: v5六因子分=Σ(权重×截面z分)=v4内核五因子+行业分位, "
+                "评分口径: v6六因子分=Σ(权重×截面z分)=v6内核五因子+行业分位, "
                 f"权重 中期动量{_w['mom']:g}/短期反转{_w['rev']:g}/"
                 f"低波动{_w['vol']:g}/回踩位置{_w['pull']:g}/量比{_w['vr']:g}/"
                 f"行业分位{_w['brank']:g}"
@@ -588,20 +590,20 @@ def _pool_section(obs, state, cal, rep_date, menv=None):
                 "; 评分图形=截面z分(中心线左负右红正, ±2.5截断); "
                 "极端标的沉底, 只认当日扫描快照; "
                 f"保鲜期{config.PICK_POOL_KEEP}个交易日, 超龄自动出池"
-                + ("; v5估算层: 当日情况=位置档位+涨跌+量能(vr≥1.1放量/<0.85缩量), "
+                + ("; v6估算层: 当日情况=位置档位+涨跌+量能(vr≥1.1放量/<0.85缩量), "
                    "支撑=MA20/压力=20日高, 入池涨跌=入池首日收盘→最近刷新日收盘, "
                    "入仓时机为信息层建议·不参与自动决策"
                    if v5 else ""), config.C_GRAY)
         else:
-            _w = config.PICK_V3_W
+            _w = config.PICK_V6_W
             body += notify.colored(
-                "评分口径: v4多因子分=Σ(权重×截面z分), 权重 中期动量"
+                "评分口径: v6多因子分=Σ(权重×截面z分), 权重 中期动量"
                 f"{_w['mom']:g}/短期反转{_w['rev']:g}/低波动{_w['vol']:g}/"
                 f"回踩位置{_w['pull']:g}/量比{_w.get('vr', 0):g}"
                 "(2026-11-18图片策略融合定版); 评分图形=截面z分"
                 "(中心线左负右红正, ±2.5截断); 极端标的沉底, 只认当日扫描快照; "
                 f"保鲜期{config.PICK_POOL_KEEP}个交易日, 超龄自动出池"
-                + ("; v5估算层: 当日情况=位置档位+涨跌+量能(vr≥1.1放量/<0.85缩量), "
+                + ("; v6估算层: 当日情况=位置档位+涨跌+量能(vr≥1.1放量/<0.85缩量), "
                    "支撑=MA20/压力=20日高, 入池涨跌=入池首日收盘→最近刷新日收盘, "
                    "入仓时机为信息层建议·不参与自动决策"
                    if v5 else ""), config.C_GRAY)
@@ -814,16 +816,16 @@ def _mkt_view_section(view):
 
 
 def _mlflow_section(res):
-    """主线演变脉络(信息层): 参考用户提供的时间轴卡片 —— 上排主线板块(家数·首板)、
-    中排情绪状态(退潮/逆势/扩张 + 涨停环比)、下排断板与空间龙头
-    口径: 主线=当日涨停家数最多的行业(东财hybk); 只做事实统计, 不做判断"""
+    """主线演变脉络(信息层): 版A双主角 —— 上排题材(涨幅·涨停家数)并附行业切片、
+    第二排情绪状态(退潮/逆势/扩张 + 涨停环比)、第三排相关题材板块涨幅、下排断板与空间龙头
+    口径: 行业=当日涨停家数最多的行业(东财hybk); 题材=涨停原因标签(同花顺); 只做事实统计"""
     days = (res or {}).get("days") or []
     if not days:
         return ""
     ds = days[-5:]
     cn_state = {"退潮": config.C_GREEN, "逆势": config.C_RED,
                 "扩张": config.C_RED, "常态": config.C_GRAY}
-    cells_top, cells_mid, cells_bot = "", "", ""
+    cells_top, cells_mid, cells_plate, cells_bot = "", "", "", ""
     w = 100.0 / len(ds)
     for r in ds:
         col = cn_state.get(r.get("state"), config.C_GRAY)
@@ -831,6 +833,18 @@ def _mlflow_section(res):
         chg_txt = f"{chg * 100:+.0f}%" if isinstance(chg, (int, float)) else "-"
         brk = r.get("break") or {}
         ld = r.get("leader") or {}
+        tt = r.get("tag_theme") or {}
+        tags = tt.get("tags") or []
+        t0 = tags[0] if tags else None
+        if t0:                                  # 题材为主标题, 行业退为切片
+            pct = t0.get("pct")
+            head = t0["tag"] + (f" {pct:+.2f}%" if isinstance(pct, (int, float)) else "")
+            line1 = f"题材涨停{t0['n']}·首板{t0['first']}"
+            line2 = f"行业 {r.get('sector') or '-'} {r.get('sector_zt', 0)}家"
+        else:
+            head = r.get("sector") or "-"
+            line1 = f"{r.get('sector_zt', 0)}家·首板{r.get('sector_first', 0)}"
+            line2 = ""
         sub = []
         if brk.get("name"):
             sub.append(f"断板 {brk['name']}")
@@ -841,15 +855,25 @@ def _mlflow_section(res):
             f"<div style='background:{col};color:#fff;border-radius:8px;padding:6px 4px;"
             f"text-align:center;font-size:12px;line-height:1.35;'>"
             f"<div style='opacity:.85;font-size:11px;'>{r['dt'][5:]}</div>"
-            f"<b>{r.get('sector') or '-'}</b>"
-            f"<div style='font-size:11px;'>{r.get('sector_zt', 0)}家·首板"
-            f"{r.get('sector_first', 0)}</div></div></td>")
+            f"<b style='font-size:13px;'>{head}</b>"
+            f"<div style='font-size:11px;'>{line1}</div>"
+            + (f"<div style='font-size:10px;opacity:.85;'>{line2}</div>" if line2 else "")
+            + "</div></td>")
         cells_mid += (
             f"<td style='padding:3px;vertical-align:top;'>"
             f"<div style='background:#ffffff;border:1px solid {col};border-radius:8px;"
             f"padding:5px 4px;text-align:center;font-size:12px;color:{col};'>"
             f"<b>{r.get('state')}</b><div style='color:#5b6270;font-size:11px;'>"
             f"涨停{r.get('total_zt', '-')} 环比{chg_txt}</div></div></td>")
+        blocks = [b for b in (tt.get("boards") or [])[:2]
+                  if isinstance(b.get("pct"), (int, float))]
+        cells_plate += (
+            f"<td style='padding:3px;vertical-align:top;'>"
+            f"<div style='background:#f2f6fd;border:1px dashed #3f7fd0;border-radius:8px;"
+            f"padding:5px 4px;text-align:center;font-size:11px;line-height:1.45;"
+            f"color:#3f7fd0;'>"
+            + ("<br>".join(f"{b['name']} {b['pct']:+.2f}%" for b in blocks) or "—")
+            + "</div></td>")
         cells_bot += (
             f"<td style='padding:3px;vertical-align:top;'>"
             f"<div style='background:#2a2f3a;color:#e8eaee;border-radius:8px;"
@@ -858,10 +882,28 @@ def _mlflow_section(res):
     s = notify.sec("主线演变脉络 (信息层 · 当日涨停分布事实统计)")
     s += (f"<table style='width:100%;border-collapse:separate;border-spacing:0;"
           f"table-layout:fixed;'><tr>{cells_top}</tr><tr>{cells_mid}</tr>"
-          f"<tr>{cells_bot}</tr></table>")
+          f"<tr>{cells_plate}</tr><tr>{cells_bot}</tr></table>")
     last = ds[-1]
+    tt = last.get("tag_theme") or {}
+    tags = tt.get("tags") or []
+    if tags:                                   # 题材口径(2026-12-24): 与行业口径并列, 仅展示
+        def _t(x):
+            p = x.get("pct")
+            return f"{x['tag']}{x['n']}家" + (f"({p:+.2f}%)" if isinstance(p, (int, float)) else "")
+        txt = "题材口径(涨停原因): " + " · ".join(_t(t) for t in tags)
+        fams = tt.get("families") or []
+        if fams:
+            f = fams[0]
+            secs = [(k, v) for k, v in (f.get("sectors") or {}).items()
+                    if v >= 2 and k and k != "-"]
+            secs.sort(key=lambda kv: -kv[1])
+            txt += f" | {f['name']}产业链{f['n']}/{last.get('total_zt', '-')}家"
+            if len(secs) > 1:
+                txt += f" 跨{len(secs)}行业(" + "/".join(f"{k}{v}家" for k, v in secs[:3]) + ")"
+        s += notify.colored(txt, config.C_GRAY)
     s += notify.colored(
-        f"口径: 主线=当日涨停家数最多的行业(东财hybk) · 退潮=涨停环比≤-35%或跌停≥涨停 · "
+        f"口径: 行业=当日涨停家数最多的行业(东财hybk) · 题材=涨停原因标签(同花顺) · "
+        f"退潮=涨停环比≤-35%或跌停≥涨停 · "
         f"逆势=缩量且涨停扩张 · 断板=前日空间龙跃出涨停池 · 空间龙头=主线板块内连板最高 | "
         f"今日全市场涨停{last.get('total_zt', '-')} 跌停{last.get('total_dt', '-')}",
         config.C_GRAY)
@@ -912,14 +954,14 @@ def _idle_cash_reason(state, cal, rep_date, sel=None, menv=None):
         return "智能选股已停用(PICK_ENABLED=False), 资金留池待人工安排"
     if not config.PICK_LIVE:
         return "选股处于观察模式(PICK_LIVE=False), 候选仅展示不实际建仓"
-    if config.PICK_V3_EN and config.PICK_V3_GATE_MA:
+    if config.PICK_V6_EN and config.PICK_V6_GATE_MA:
         gate_bad = None
         mi = (menv or {}).get("idx") or {}
         if sel is not None and sel.get("gate_ok") is False:
             gate_bad, gate_txt = True, sel.get("gate_txt") or ""
         elif sel is None and mi and mi.get("ma20") is not None:
             gate_bad = mi["close"] < mi["ma20"]
-            gate_txt = (f"上证收{mi['close']:.2f}≤MA{config.PICK_V3_GATE_MA}"
+            gate_txt = (f"上证收{mi['close']:.2f}≤MA{config.PICK_V6_GATE_MA}"
                         f"({mi['ma20']:.2f})")
         if gate_bad:
             return (f"大盘门控关闭({gate_txt}), 暂停新开仓(持仓退出不受影响)")
@@ -936,7 +978,7 @@ def _idle_cash_reason(state, cal, rep_date, sel=None, menv=None):
     if left:                                     # 距下次调仓>0个交易日
         if config.PICK_HOT_EN and pool_n:
             return (f"非调仓日(距下次约{left}个交易日), 候选池{pool_n}只中无达标"
-                    f"特别好机会(多因子分≥{config.PICK_HOT_V3_SCORE:.1f}"
+                    f"特别好机会(多因子分≥{config.PICK_HOT_V6_SCORE:.1f}"
                     f"/20日动量≥{config.PICK_HOT_MOM * 100:.0f}%), 按纪律等待")
         return (f"非调仓日(距下次约{left}个交易日), "
                 f"常规每{config.PICK_REBAL}个交易日调仓一次")
@@ -1143,14 +1185,16 @@ def build_report(state, fills, last_closes, rep_date, sel=None, stale=None, plan
         body += _mkt_view_section(mview)
     body += (notify.sec("口径")
              + notify.colored(
-                 ((config.PICK_V5_EN and config.PICK_V5_SCORE_EN)
-                  and "v5六因子机构路线(2026-11-19 brank采纳: v4内核五因子+0.5行业分位, "
+                 ((config.PICK_V6_INFO_EN and config.PICK_V6_SCORE_EN)
+                  and "v6六因子机构路线(2026-11-19 brank采纳: v6内核五因子+0.5行业分位, "
                       "半年窗口brank全档稳健+27~32%/MDD改善; 归档v4管线零改动) | "
-                  or "v4多因子机构路线(2026-11-18图片策略融合定版, bt_quant_v3.py三轮回测: "
+                  or "v6机构路线(2026-11-18图片策略融合定版, bt_quant_v3.py三轮回测: "
                       "全窗口286日+169%/MDD-11.6%/胜率46.7%, 半年熊市窗口+20.7%不败) | ")
-                 + ("选股=全市场行业板成分股, 门槛'趋势内回调'(收盘>MA20/60且MA20上行, 120日跳段动量≥0, "
+                 + (("选股=全市场细分概念成分股, " if getattr(config, "UNIV_MODE", "industry") == "concept"
+                     else "选股=全市场行业板成分股, ")
+                    + "门槛'趋势内回调'(收盘>MA20/60且MA20上行, 120日跳段动量≥0, "
                      "乖离≤15%, 5日≤6%, 20日≤45%), "
-                    + (config.PICK_V5_EN and config.PICK_V5_SCORE_EN
+                    + (config.PICK_V6_INFO_EN and config.PICK_V6_SCORE_EN
                        and "六因子z-score打分(0.5中期动量+1短期反转+1低波+0.5回踩"
                            "乖离+0.5量比+0.5行业分位brank)取TopK | "
                        or "五因子z-score打分(0.5中期动量+1短期反转+1低波+0.5回踩"
@@ -1158,11 +1202,11 @@ def build_report(state, fills, last_closes, rep_date, sel=None, stale=None, plan
                     + "退出=阶梯止盈+阶梯止损+吊灯止损(22日最高收盘-2×ATR14)先到先卖, "
                     "空仓不自动重入(入场只走调仓日选股挂单; 特别好机会可忽略调仓日与冷却期临时建仓) | "
                     "大盘门控: 上证收盘<MA20暂停新开仓 | "
-                    + ("v5估算层(2026-11-19): 压力/支撑位+回踩确认档+入仓时机为信息层, "
+                    + ("v6估算层(2026-11-19): 压力/支撑位+回踩确认档+入仓时机为信息层, "
                        "不参与自动决策, 时机=支撑MA20上方企稳低吸/放量突破压力跟随 | "
-                       if config.PICK_V5_EN else ""))
-                 if config.PICK_V3_EN else
-                 ("v2.5双模策略 | 每股独立子账户, 趋势腿满仓买入, 阶梯止盈(浮盈<15%带宽6%/"
+                       if config.PICK_V6_INFO_EN else ""))
+                 if config.PICK_V6_EN else
+                 ("v6策略 | 每股独立子账户, 趋势腿满仓买入, 阶梯止盈(浮盈<15%带宽6%/"
                   "15~30%带10%/≥30%带15%)+阶梯止损(浮盈<25%线-12%/25~50%线+3%/≥50%线+10%)+MA10破位"
                   "三退出先到先卖/超跌·冰点腿半仓, 买入资金来自本账户卖出回款; 已清仓子账户现金在每个调仓日"
                   "归集入选股池, 由智能选股补入新标的 | "), config.C_GRAY)

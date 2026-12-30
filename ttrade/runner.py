@@ -56,6 +56,75 @@ if DRY_RUN:
     notify.DRY = True
 
 
+_LIVE_PREP = {}   # (code, 日期) -> {"atr","lv"}: 盘中实时档位的日线基准, 每标的每日算一次
+
+
+def _live_prep(code, today):
+    """盘中实时档位用的日线基准(仅昨日已收盘日K, 无未来函数), 每日缓存一次"""
+    key = (code, today)
+    if key in _LIVE_PREP:
+        return _LIVE_PREP[key]
+    out = None
+    try:
+        bars = quotes.fetch_kline_bars(code, klt=101, lmt=80)
+        if bars and bars[-1]["dt"][:10] == today:
+            bars = bars[:-1]            # 剔除今日形成中bar, 指标只用昨日收盘
+        if len(bars) >= 21:
+            trs = [max(bars[i]["high"] - bars[i]["low"],
+                       abs(bars[i]["high"] - bars[i - 1]["close"]),
+                       abs(bars[i]["low"] - bars[i - 1]["close"]))
+                   for i in range(-14, 0)]
+            atr = sum(trs) / 14
+            from ttrade import levels as lv_mod
+            z = None
+            if getattr(config, "LV_CHIP_EN", True):
+                try:
+                    from ttrade import chip as chip_mod
+                    z = chip_mod.chip_zone(bars)
+                except Exception:
+                    z = None
+            out = {"atr": atr, "lv": lv_mod.daily_levels(bars, z)}
+    except Exception as e:
+        print(f"[实时档位] {code} 日线基准获取失败: {e}")
+    _LIVE_PREP[key] = out
+    return out
+
+
+def apply_live_levels(state, code, plan, px, now):
+    """2026-12-25 盘中即时档位: 用当前价作锚实时算低吸/高抛/止损, 覆盖 t_plan 的静态价位
+    t_plan.csv 至此降级为展示推送与T量来源, 不再作为交易价位入参
+    防抖: 锚相对上次生效锚变动不足 LV_LIVE_DEBOUNCE 时沿用上次档位, 避免档位抖动"""
+    prep = _live_prep(code, now.strftime("%Y-%m-%d"))
+    if not prep or not prep.get("atr"):
+        return False
+    from ttrade import levels as lv_mod
+    p = lv_mod.plan(px, prep["atr"], prep["lv"])
+    if not p:
+        return False
+    today = now.strftime("%Y-%m-%d")
+    cache = state.setdefault("live_levels", {})
+    last = cache.get(code) or {}
+    thr = getattr(config, "LV_LIVE_DEBOUNCE", 0.005)
+    if (last.get("date") == today and last.get("anchor")
+            and abs(px / last["anchor"] - 1) < thr and last.get("plan")):
+        p = last["plan"]
+    else:
+        cache[code] = {"date": today, "anchor": px, "plan": p}
+    for k in ("buy_low", "buy_high"):          # 破位置空 -> 删键(策略按无区间处理)
+        if p.get(k) is None:
+            plan.pop(k, None)
+        else:
+            plan[k] = p[k]
+    plan["sell_low"] = p.get("sell_low")
+    plan["sell_high"] = p.get("sell_high")
+    if p.get("stop_loss"):
+        plan["stop_loss"] = [p["stop_loss"]]
+    if p.get("min_spread"):
+        plan["min_spread"] = p["min_spread"]
+    plan["live_anchor"] = px
+    return True
+
+
 def in_window(now):
     """工作日 9:30-11:30, 13:00-15:00"""
     if now.weekday() >= 5:
@@ -172,6 +241,21 @@ def run_cycle(state, now, dry=False):
     regime = _regime_of_today(now)
     if regime and not dry:
         print(f"[大盘门控] {regime['reason']}")
+    # 2026-12-25 盘中即时档位: 用当前价实时重算低吸/高抛/止损, 覆盖 t_plan 静态价位
+    if getattr(config, "LV_LIVE_EN", True):
+        _n_live = 0
+        for code, plan in tplan.items():
+            px = prices.get(code)
+            if not px:
+                continue
+            try:
+                if apply_live_levels(state, code, plan, px, now):
+                    _n_live += 1
+            except Exception as e:
+                print(f"[实时档位] {code} 计算失败(沿用t_plan价位):", e)
+        if _n_live:
+            print(f"[{now.strftime('%H:%M:%S')}] 实时档位已更新 {_n_live} 只"
+                  f"(锚=现价, t_plan价位不再作为交易入参)")
     # 逐股信号检查(告警+AI+模拟盘一体)
     for code, plan in tplan.items():
         q = fresh.get(code)
@@ -280,6 +364,19 @@ def main():
     last_brief_date = None
     last_ml_date = None
     last_succ_date = None
+    # 盘中档位重算(2026-12-25): 记录已重算的(日期,时点), 防止同一时点重复触发
+    replan_done = set()
+
+    def _replan_times():
+        out = []
+        for s in getattr(config, "T_REPLAN_TIMES", ()):
+            try:
+                hh, mm = str(s).split(":")
+                out.append(datetime.time(int(hh), int(mm)))
+            except Exception:
+                pass
+        return sorted(out)
+
     while True:
         now = datetime.datetime.now()
         try:
@@ -318,6 +415,23 @@ def main():
                 except Exception as e:
                     print("[t_plan生成] 失败(不影响主流程):", e)
                 last_auction_date = now.date()
+            # 盘中档位重算(2026-12-25): 竞价锚定后走势偏离 -> 10:30/13:30用当前实时价
+            # 重新锚定档位; 只重算价位不改仓位/T量; 进程晚启动只补跑最近一个时点
+            if now.weekday() < 5 and getattr(config, "TPLAN_GEN_EN", False):
+                _due = [hm for hm in _replan_times()
+                        if now.time() >= hm and (now.date(), hm) not in replan_done]
+                if _due:
+                    for _x in _due[:-1]:
+                        replan_done.add((now.date(), _x))
+                    replan_done.add((now.date(), _due[-1]))
+                    try:
+                        from ttrade import tplan_gen
+                        tplan_gen.generate_daily_plan(now=now, dry=DRY_RUN,
+                                                      intraday=True)
+                        print(f"[tplan重算] {now.strftime('%H:%M:%S')} "
+                              f"按当前价重锚档位完成")
+                    except Exception as e:
+                        print("[tplan重算] 失败(不影响主流程):", e)
             # 11:31 午盘重预测(每日一次, 2026-11-23): 上午形态 → 调整下午做T
             # 区间/T量并写回t_plan(下轮run_cycle自动重载); 窗口放宽到13:00前,
             # 进程若11:31未醒(午休重启等), 12:xx仍可补跑(上午bar切片仍可取)

@@ -9,16 +9,16 @@ def _mkt_gate(idx_bars, rep_date):
     """v3大盘门控: 五态引擎(common/market.regime5_gate, 2026-11-24)或MA20二值(回退模式)
     五态: STRONG/STABILIZE/RECOVERY放行新开仓, WEAK/OVERSOLD拦截(回测286日
     +224% vs 基线+134%, MDD同-16.2%, 详见common/market.py文件头);
-    PICK_V3_GATE_REGIME5=False或引擎异常时回退MA20口径(与bt_quant_v3同源);
+    PICK_V6_GATE_REGIME5=False或引擎异常时回退MA20口径(与bt_quant_v3同源);
     数据缺失放行(fail-open); v3关闭或门控停用时恒放行(返回空说明文字)"""
-    if not config.PICK_V3_EN or not config.PICK_V3_GATE_MA:
+    if not config.PICK_V6_EN or not config.PICK_V6_GATE_MA:
         return True, ""
-    if getattr(config, "PICK_V3_GATE_REGIME5", False):
+    if getattr(config, "PICK_V6_GATE_REGIME5", False):
         try:
             return market.regime5_gate(idx_bars, rep_date)   # 公共大盘诊断(五态门控)
         except Exception as e:
             print("[量化] 五态门控异常, 回退MA20门控:", e)
-    w = config.PICK_V3_GATE_MA
+    w = config.PICK_V6_GATE_MA
     bars = [b for b in (idx_bars or []) if b["dt"][:10] <= (rep_date or "9999-99-99")]
     if len(bars) < w:
         return True, f"指数日K不足{len(bars)}根, 门控放行"

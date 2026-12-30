@@ -942,16 +942,25 @@ window.__qs_state={};
         const c=STC[r.state]||GY, chg=(r.zt_chg==null?'-':(r.zt_chg*100).toFixed(0)+'%');
         const brk=r.break&&r.break.name?('断板 '+r.break.name):'';
         const ld=r.leader&&r.leader.name?('龙头 '+r.leader.name+r.leader.lbc+'板'):'';
+        const TT=r.tag_theme||{},TS=TT.tags||[],T0=TS[0],BS=(TT.boards||[]).slice(0,2);
+        const head=T0?(T0.tag+(T0.pct==null?'':' '+(T0.pct>=0?'+':'')+T0.pct.toFixed(2)+'%')):r.sector;
+        const line1=T0?('题材涨停'+T0.n+'·首板'+T0.first):(r.sector_zt+'家·首板'+r.sector_first);
+        const line2=T0?('行业 '+r.sector+' '+r.sector_zt+'家'):'';
+        const plate=BS.filter(function(b){return b.pct!=null;})
+          .map(function(b){return b.name+' '+(b.pct>=0?'+':'')+b.pct.toFixed(2)+'%';}).join('<br>')||'—';
         h+='<div style="flex:1;min-width:0;">'
           +'<div style="background:'+c+';color:#fff;border-radius:8px;padding:8px 6px;text-align:center;font-size:12px;line-height:1.4;">'
           +'<div style="opacity:.85;font-size:11px;">'+r.dt.slice(5)+'</div>'
-          +'<b>'+r.sector+'</b><div style="font-size:11px;">'+r.sector_zt+'家·首板'+r.sector_first+'</div></div>'
+          +'<b style="font-size:13px;">'+head+'</b><div style="font-size:11px;">'+line1+'</div>'
+          +(line2?'<div style="font-size:10px;opacity:.85;">'+line2+'</div>':'')+'</div>'
           +'<div style="border:1px solid '+c+';border-radius:8px;padding:6px;text-align:center;font-size:12px;color:'+c+';margin-top:6px;">'
           +'<b>'+r.state+'</b><div style="color:'+GY+';font-size:11px;">涨停'+r.total_zt+' 环比'+chg+'</div></div>'
+          +'<div style="border:1px dashed #c8cdd6;border-radius:8px;padding:5px;text-align:center;font-size:11px;color:#3f7fd0;margin-top:6px;">'
+          +plate+'</div>'
           +'<div style="background:#2a2f3a;color:#e8eaee;border-radius:8px;padding:6px;text-align:center;font-size:11px;line-height:1.5;margin-top:6px;">'
           +(brk||ld?(brk+'<br>'+ld):'—')+'</div></div>';
       });
-      h+='</div><div class="mut" style="margin-top:6px;">口径: 主线=当日涨停家数最多的行业(东财hybk) · 退潮=涨停环比≤-35%或跌停≥涨停 · 断板=前日空间龙跃出涨停池 · 空间龙头=主线板块内连板最高</div>';
+      h+='</div><div class="mut" style="margin-top:6px;">口径: 题材=涨停原因标签(同花顺)+相关题材板块涨幅 · 行业=当日涨停家数最多的行业(东财hybk, 作切片) · 退潮=涨停环比≤-35%或跌停≥涨停 · 断板=前日空间龙跃出涨停池 · 空间龙头=主线板块内连板最高</div>';
       elF.innerHTML=h;
     }
   }

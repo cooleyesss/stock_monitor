@@ -68,3 +68,18 @@ Write-Host $out
 if ($LASTEXITCODE -ne 0) {
     Write-Host "quant_daily.py 退出码 $LASTEXITCODE" -ForegroundColor Red
 }
+
+# 盘后K线预热(2026-12-25 方案2): 把概念宇宙约2400只日K灌入 kline180 缓存池,
+#   次日 quant 选股扫描(20日均额/近5日收益)直接命中本地缓存, 免逐只外呼(约15-20分钟)
+#   后台异步执行, 不阻塞收盘流程; 断点续传: 重复跑只补缺, 已缓存自动跳过
+$warmLog = Join-Path $quantLogDir 'warm_kline.log'
+Write-Host "Starting kline warm-up (common/warm_kline.py, background)..." -ForegroundColor Cyan
+try {
+    Start-Process python -ArgumentList '-u', "`"$root\common\warm_kline.py`"", '--workers', '3' `
+        -WorkingDirectory $root -WindowStyle Hidden `
+        -RedirectStandardOutput $warmLog `
+        -RedirectStandardError (Join-Path $quantLogDir 'warm_kline.err.log')
+    Write-Host "warm_kline started (log: data\quant\warm_kline.log)" -ForegroundColor Green
+} catch {
+    Write-Host "warm_kline 启动失败: $_" -ForegroundColor Red
+}

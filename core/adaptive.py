@@ -140,13 +140,13 @@ def build_exit_plan(a, bars):
         return None
     pf, pfh = close / ent - 1, hmax / ent - 1
     lines = []
-    if config.PICK_V3_EN and config.PICK_V3_EXIT == "chand":
+    if config.PICK_V6_EN and config.PICK_V6_EXIT == "chand":
         if bars and len(bars) >= 35:
             ind = build_ind(bars)
             j = len(bars) - 1
             atr = ind["atr"][j]
-            if atr and j >= config.PICK_V3_CHAND_N - 1:
-                n, k = config.PICK_V3_CHAND_N, config.PICK_V3_CHAND_K
+            if atr and j >= config.PICK_V6_CHAND_N - 1:
+                n, k = config.PICK_V6_CHAND_N, config.PICK_V6_CHAND_K
                 hh = max(b["close"] for b in bars[j - n + 1:])
                 lines.append({"kind": "吊灯止损", "price": hh - k * atr,
                               "note": f"{n}日最高收盘{hh:.2f} − {k}×ATR{atr:.3f}"})

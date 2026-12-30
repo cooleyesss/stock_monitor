@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MA10趋势破位退出(v2.5, 趋势腿): 收盘跌破MA10清仓; 仅在PICK_V3_EXIT非"chand"时启用
+"""MA10趋势破位退出(v2.5, 趋势腿): 收盘跌破MA10清仓; 仅在PICK_V6_EXIT非"chand"时启用
 (回测: MA10紧退出-6.5%~-11%/MDD-40%+, 已被吊灯止损取代)"""
 import config_quant as config
 from core import adaptive
@@ -12,7 +12,7 @@ class ExitMA10(adaptive.Rule):
 
     def enabled(self, ctx):
         return bool(ctx.st["sh_tr"] and not (
-            config.PICK_V3_EN and config.PICK_V3_EXIT == "chand"))
+            config.PICK_V6_EN and config.PICK_V6_EXIT == "chand"))
 
     def evaluate(self, ctx):
         if ctx.cl < ctx.ma10:
