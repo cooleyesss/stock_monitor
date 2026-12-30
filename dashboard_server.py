@@ -89,6 +89,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(api.watch_add(payload.get("q") or ""))
             if path == "/api/ttrade/watch/remove":
                 return self._json(api.watch_remove(payload.get("code") or ""))
+            if path == "/api/ttrade/position/add":
+                return self._json(api.ttrade_pos_add(payload.get("q") or "",
+                                                     payload.get("shares"),
+                                                     payload.get("cost")))
         except Exception as e:
             return self._json({"ok": False, "msg": f"{type(e).__name__}: {e}"}, 500)
         return self._json({"ok": False, "msg": "未知路由"}, 404)

@@ -153,6 +153,95 @@ def save_state(state, dry=False):
     os.replace(tmp, config.STATE_PATH)
 
 
+# ---------------- 看板手动新增持仓(2026-12-30) ----------------
+# 看板不直写状态文件(盘中runner内存态会覆盖外部修改): 写标记文件, runner启动/每轮合并入账后删除
+POS_ADD_PATH = os.path.join(os.path.dirname(config.STATE_PATH), "pos_add.json")
+
+
+def read_pos_add():
+    """待入账的新增持仓标记列表; 文件缺失/损坏返回[]"""
+    if not os.path.exists(POS_ADD_PATH):
+        return []
+    try:
+        with open(POS_ADD_PATH, encoding="utf-8") as f:
+            return (json.load(f) or {}).get("adds") or []
+    except Exception:
+        return []
+
+
+def append_pos_add(marker):
+    """看板侧追加一笔新增持仓标记(读旧列表后原子覆写, 支持连续多笔)"""
+    adds = read_pos_add()
+    adds.append(marker)
+    tmp = POS_ADD_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"adds": adds}, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, POS_ADD_PATH)
+
+
+def apply_pos_add(state, marker):
+    """把一笔新增持仓合并进state: 扣减现金(股数x成本, 手续费视作含在成本价里),
+    orig_cost=cost(整体累计成本基准口径与init_state一致); 返回日志文本,
+    无效/与现有持仓重复返回None(调用方同样消费掉标记, 防反复重试)"""
+    code = str(marker.get("code") or "")
+    try:
+        shares = int(marker.get("shares") or 0)
+        cost = float(marker.get("cost") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not (len(code) == 6 and code.isdigit()) or shares <= 0 or cost <= 0:
+        return None
+    if code in state.get("positions", {}):
+        return None                    # 已在持仓(看板已拦截, 此处防御)
+    name = str(marker.get("name") or code)
+    amt = round(shares * cost, 2)
+    state["cash"] = round(state.get("cash") or 0.0, 2) - amt
+    state["positions"][code] = {"name": name, "shares": shares,
+                                "cost": cost, "orig_cost": cost}
+    # 清仓再接回的旧基准若还在, 清掉(新增已显式给orig_cost, 防"接回恢复"拿到过期值)
+    state.setdefault("cleared_cost", {}).pop(code, None)
+    state.get("today_lot", {}).pop(code, None)
+    return (f"[新增持仓] {name}({code}) {shares}股@{cost:.3f} 已入账, "
+            f"现金-{amt:,.2f} (看板{marker.get('ts', '')})")
+
+
+def consume_pos_add(state):
+    """应用全部待入账标记: 无论成功/无效都清除文件; 有入账时立即落盘
+    (run_cycle休市时早退不落盘, 新增持仓必须独立持久化); 返回日志文本或None"""
+    adds = read_pos_add()
+    if not adds:
+        return None
+    msgs = []
+    for m in adds:
+        msg = apply_pos_add(state, m or {})
+        if msg:
+            msgs.append(msg)
+    try:
+        os.remove(POS_ADD_PATH)
+    except OSError:
+        pass
+    if msgs:
+        save_state(state)
+    return "\n".join(msgs) if msgs else None
+
+
+def commit_pos_add_direct(marker):
+    """看板保存即直接入账: load_state -> 合并 -> save_state, 返回(ok, 消息)。
+    与盘中runner并发写: 双方都是tmp+os.replace原子写, 文件不会损坏, 内容以最后
+    一次写为准; 调用方必须同时append_pos_add落标记, runner消费标记同步内存态后
+    即最终一致(否则runner下一轮save会把内存旧态覆盖回磁盘, 本次新增丢失)"""
+    state = load_state()
+    if not state:
+        return False, "状态文件缺失或损坏, 无法直接入账"
+    msg = apply_pos_add(state, marker)
+    if msg:
+        save_state(state)
+        return True, msg
+    if str(marker.get("code") or "") in state.get("positions", {}):
+        return False, "该股已在实时持仓中"
+    return False, "新增持仓参数无效"
+
+
 def rollover(state, now, dry=False):
     """新交易日: 归档昨日数据并重置日内状态"""
     td = today_str(now)

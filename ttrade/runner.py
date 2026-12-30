@@ -297,6 +297,11 @@ def main():
         state = tstate.init_state()
         tstate.save_state(state)
 
+    # 看板"实时持仓·新增"待入账标记(2026-12-30): 启动即合并(盘后添加的, 下次启动生效)
+    _msg = tstate.consume_pos_add(state)
+    if _msg:
+        print(_msg)
+
     # 手动同步真实卖出
     if MANUAL_SELL:
         i = sys.argv.index("--manual-sell")
@@ -381,6 +386,10 @@ def main():
         now = datetime.datetime.now()
         try:
             tstate.rollover(state, now)
+            # 看板新增持仓标记(2026-12-30): 每轮检查并入账, 成功即独立落盘
+            _msg = tstate.consume_pos_add(state)
+            if _msg:
+                print(_msg)
             # 8:45 新闻雷达隔夜汇总(每日一次): 上一交易日收盘以来快讯 ->
             # LLM板块/持仓打分 -> 微信推送 + 存档(供9:00 SVM特征与9:26 t_plan参考)
             if (now.weekday() < 5 and last_brief_date != now.date()

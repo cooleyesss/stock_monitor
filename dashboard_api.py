@@ -859,6 +859,15 @@ def _state_ttrade():
     return _read_json(config.STATE_PATH, {}) or {}
 
 
+def _pending_pos_add():
+    """看板新增持仓待入账笔数(pos_add.json标记, 2026-12-30)"""
+    try:
+        from ttrade import state as tstate
+        return len(tstate.read_pos_add())
+    except Exception:
+        return 0
+
+
 # ---- 持仓股日K + 做T操作点 (供前端 K 线组件) ----
 _T_KLT, _T_BARS = 101, 120
 
@@ -1320,6 +1329,45 @@ def watch_remove(code):
     return {"ok": True}
 
 
+def ttrade_pos_add(q, shares, cost):
+    """ttrade 实时持仓手动新增(2026-12-30): 不直写 sim_state.json(盘中runner内存态
+    会覆盖外部修改), 落标记 data/ttrade/pos_add.json 由 runner 启动/每轮合并入账"""
+    code, name = _resolve_stock(str(q or "").strip())
+    if not code:
+        return {"ok": False, "msg": name}
+    try:
+        shares = int(shares)
+        cost = float(cost)
+    except (TypeError, ValueError):
+        return {"ok": False, "msg": "股数/成本需为数字"}
+    if shares <= 0 or shares % 100:
+        return {"ok": False, "msg": "股数需为100的整数倍"}
+    if cost <= 0:
+        return {"ok": False, "msg": "成本需大于0"}
+    try:
+        from ttrade import state as tstate
+    except Exception as e:
+        return {"ok": False, "msg": f"ttrade模块加载失败: {e}"}
+    st = _state_ttrade()
+    if code in (st.get("positions") or {}):
+        return {"ok": False, "msg": f"{name or code} 已在实时持仓中, 无需重复新增"}
+    if any(str(m.get("code")) == code for m in tstate.read_pos_add()):
+        return {"ok": False, "msg": f"{name or code} 已提交待入账, 请勿重复提交"}
+    marker = {"code": code, "name": name or code, "shares": shares, "cost": cost,
+              "ts": datetime.datetime.now().strftime("%m-%d %H:%M")}
+    ok, dmsg = tstate.commit_pos_add_direct(marker)
+    if ok:
+        # 同步落标记: runner下一轮消费标记对齐内存态(防其周期性落盘覆盖本次新增)
+        tstate.append_pos_add(marker)
+        return {"ok": True, "code": code, "name": name or code,
+                "msg": f"{name or code} 已入账: {shares}股@{cost}, "
+                       f"现金扣减{round(shares * cost, 2):,.2f}"}
+    # 直接入账失败(状态文件缺失/损坏): 退化为标记队列, runner下轮/启动时入账
+    tstate.append_pos_add(marker)
+    return {"ok": True, "code": code, "name": name or code,
+            "msg": f"{name or code} 已登记 {shares}股@{cost}, 待runner入账({dmsg})"}
+
+
 def _attach_concept(*lists):
     """给个股行附细分题材标签(同花顺概念; 本地缓存优先, 缺失的后台渐进补齐, 不阻塞接口)"""
     codes = [str(r.get("code")) for lst in lists for r in (lst or []) if r.get("code")]
@@ -1503,6 +1551,7 @@ def ttrade():
         "cum_net": cum_net,
         "positions": pos_rows,
         "watch": watch_rows,
+        "pending_add": _pending_pos_add(),
         "today_trades": tr_rows,
         "unclosed_legs": unclosed,
         "daily_history": [{"date": d.get("date"), "n_trades": d.get("n_trades"),

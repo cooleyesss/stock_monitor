@@ -262,6 +262,26 @@ html[data-theme="dark"] .st-wait{background:#422006;color:#fde68a}
   <div id="pane-quant" style="display:none"></div>
 </div>
 
+<div class="drawer" id="posadd-drawer" onclick="if(event.target===this)closePosAdd()">
+  <div class="box" style="width:min(460px,94vw)">
+    <h3 style="margin:0 0 8px">新增 ttrade 实时持仓</h3>
+    <div style="display:flex;flex-direction:column;gap:8px">
+      <input id="pa-q" placeholder="代码或名称，如 600519 / 贵州茅台" onkeydown="if(event.key==='Enter')addPos()">
+      <div style="display:flex;gap:8px">
+        <input id="pa-shares" type="number" step="100" min="100" placeholder="股数(100整数倍)" style="flex:1" onkeydown="if(event.key==='Enter')addPos()">
+        <input id="pa-cost" type="number" step="0.001" min="0.001" placeholder="成本价" style="flex:1" onkeydown="if(event.key==='Enter')addPos()">
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button class="sm green" onclick="addPos()">确认入账</button>
+        <button class="sm gray" onclick="closePosAdd()">取消</button>
+        <span class="small muted" id="pa-msg"></span>
+      </div>
+      <span class="small muted">现金按 股数×成本 扣减(手续费视作含在成本价); 确认后立即入账显示;
+        新增的票需加入做T计划才会有做T信号</span>
+    </div>
+  </div>
+</div>
+
 <div class="drawer" id="drawer">
   <div class="box">
     <h3 style="margin:0 0 8px">持仓母表编辑 (mystock_test.csv)</h3>
@@ -368,15 +388,41 @@ function initTheme(){
 }
 
 // ============ 取数 ============
-async function getJSON(url){
-  try{const r=await fetch(url);return await r.json();}catch(e){return {error:'请求失败: '+e};}
+async function getJSON(url,timeout){
+  // 2026-12-30 加固: 默认15s超时(冷缓存时接口曾20s+, fetch无超时会一直pending, 界面永远"加载中")
+  timeout=timeout||15000;
+  try{
+    const c=new AbortController();const t=setTimeout(()=>c.abort(),timeout);
+    const r=await fetch(url,{signal:c.signal});clearTimeout(t);
+    return await r.json();
+  }catch(e){return {error:'请求失败: '+e};}
 }
 async function loadMarket(){S.market=await getJSON('/api/market');if(S.tab==='home')renderHome();}
 async function loadMainline(){S.mainline=await getJSON('/api/mainline');if(S.tab==='home')renderHome();}
 let _ttradeSeq=0;
 function _setDataTime(ts){const el=document.getElementById('data-time');if(!el)return;if(ts==null||!isFinite(ts)){el.textContent='最新数据 --';return;}const d=new Date(ts*1000),p=n=>String(n).padStart(2,'0');el.textContent='最新数据 '+d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());}
-async function loadTtrade(){const seq=++_ttradeSeq;const d=await getJSON('/api/ttrade?t='+Date.now());if(seq!==_ttradeSeq)return;/* 丢弃过期响应: 10s轮询与增删关注并发时, 旧响应不再覆盖新数据 */S.ttrade=d;_setDataTime(d&&d.data_ts);const live=document.getElementById('live');live.textContent='●';live.title='最近刷新 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});if(S.tab==='ttrade')renderTtrade();}
-async function loadQuant(){S.quant=await getJSON('/api/quant');if(S.tab==='quant')renderQuant();}
+async function loadTtrade(){
+  const seq=++_ttradeSeq;const d=await getJSON('/api/ttrade?t='+Date.now());
+  if(seq!==_ttradeSeq)return;/* 丢弃过期响应: 10s轮询与增删关注并发时, 旧响应不再覆盖新数据 */
+  const live=document.getElementById('live');
+  if(d&&d.error){
+    // 刷新失败: 有旧数据则保留继续展示, 无旧数据给出明确重试提示(2026-12-30)
+    if(live){live.textContent='○';live.title='刷新失败 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});}
+    if(S.tab==='ttrade'){
+      if(S.ttrade)renderTtrade();
+      else document.getElementById('pane-ttrade').innerHTML='<div class="card">ttrade 数据获取失败('+d.error+')，10 秒后自动重试…</div>';
+    }
+    return;
+  }
+  S.ttrade=d;_setDataTime(d&&d.data_ts);
+  if(live){live.textContent='●';live.title='最近刷新 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});}
+  if(S.tab==='ttrade')renderTtrade();
+}
+async function loadQuant(){
+  const d=await getJSON('/api/quant');
+  if(d&&d.error&&S.quant)return;   // 刷新失败保留旧数据(2026-12-30), 10s轮询自动重试
+  S.quant=d;if(S.tab==='quant')renderQuant();
+}
 async function loadHistory(){
   const p=S.period;let q='?range='+p.range;
   if(p.range==='custom')q+='&start='+p.start+'&end='+p.end;
@@ -960,7 +1006,8 @@ function renderTtrade(){
     // 持仓表
     const dayPnlSum=(t.positions||[]).reduce((s,p)=>s+(p.day_pnl||0),0);
     h+=`<div class="card"><h3>实时持仓 <span class="sub">${(t.positions||[]).length} 只 · 现价随盘中刷新</span>
-      <span class="badge ${FMT.cls(dayPnlSum)}">今日持仓浮动 ${FMT.money(dayPnlSum)}</span></h3>
+      <span class="badge ${FMT.cls(dayPnlSum)}">今日持仓浮动 ${FMT.money(dayPnlSum)}</span>
+      <span style="float:right;margin-right:8px"><button class="sm green" onclick="openPosAdd()">＋ 新增持仓</button></span></h3>
       <div style="overflow:auto"><table data-sort="pos"><tr>${POS_HEAD}</tr>`;
     (t.positions||[]).forEach(p=>{h+=posRowHtml(p,false);});
     h+=`</table></div></div>`;
@@ -1057,6 +1104,33 @@ async function removeWatch(code){
       await loadTtrade();
     }else toast(d.msg||'移除失败');
   }catch(e){toast('移除失败');}
+}
+// 实时持仓手动新增(2026-12-30): 弹窗输入, 保存即直接入账(写sim_state.json, 看板立刻显示);
+// 同时落标记由ttrade runner下一轮同步其内存态(防runner周期性落盘覆盖本次新增)
+function openPosAdd(){
+  document.getElementById('posadd-drawer').classList.add('on');
+  document.getElementById('pa-msg').textContent='';
+  const q=document.getElementById('pa-q');if(q){q.value='';q.focus();}
+  document.getElementById('pa-shares').value='';
+  document.getElementById('pa-cost').value='';
+}
+function closePosAdd(){document.getElementById('posadd-drawer').classList.remove('on');}
+async function addPos(){
+  const q=document.getElementById('pa-q').value.trim();
+  const shares=parseInt(document.getElementById('pa-shares').value,10);
+  const cost=parseFloat(document.getElementById('pa-cost').value);
+  const msg=document.getElementById('pa-msg');
+  if(!q||!shares||!cost){msg.textContent='请填写 代码(或名称)/股数/成本';return;}
+  if(shares%100){msg.textContent='股数需为100的整数倍';return;}
+  msg.textContent='入账中…';
+  try{
+    const r=await fetch('/api/ttrade/position/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({q,shares,cost})});
+    const d=await r.json();
+    if(!d.ok){msg.textContent=d.msg||'入账失败';return;}
+    toast(d.msg||'已入账');
+    closePosAdd();
+    await loadTtrade();   // 状态文件已直写, 立即刷新显示
+  }catch(e){msg.textContent='请求失败: '+e;}
 }
 
 // ============ 个股日K + 做T操作点(ECharts) ============
